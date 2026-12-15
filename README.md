@@ -107,6 +107,8 @@ Run `node --test tests/protocol.test.js` for the codec or `npm test` for all tes
 Generated bundles, source maps, ZIP releases, and `node_modules` are excluded from the current source tree. Historical commits may still contain previous release files.
 
 ## Contact
+Shop:
+https://www.doiting.com/product/audio-recording-card/
 
 Email:
 
