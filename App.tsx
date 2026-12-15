@@ -1,9 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  BackHandler,
   Animated,
   Alert,
   Easing,
+  FlatList,
   Image,
   Modal,
   Platform,
@@ -23,7 +25,18 @@ import Feather from "react-native-vector-icons/Feather";
 import Video from "react-native-video";
 import RNFS from "react-native-fs";
 import NativeLocalStorage from "./specs/NativeLocalStorage";
+import DEVICE_IMAGE_URI from "./src/assets/deviceImage";
 import AiWorkspace from "./src/components/AiWorkspace";
+import LiveInterpretation from "./src/components/LiveInterpretation";
+import { interpretationAddress } from "./src/utils/interpretationAddress";
+import SummaryQuestion from "./src/components/SummaryQuestion";
+import FloatingNotice from "./src/components/FloatingNotice";
+import TransferConfirm, { TransferConfirmation } from "./src/components/TransferConfirm";
+import DownloadQueueCard from "./src/components/DownloadQueueCard";
+import { importPhoneAudio } from "./src/services/importAudio";
+import { SubscriptionScreen } from "@cozylife/subscription";
+import { pollPlaybackPosition } from "./src/utils/playbackPosition";
+import { createDownloadSpeedMeter, formatDownloadSpeed } from "./src/utils/downloadSpeed";
 import { createAiM8BleClient } from "./src/services/aiM8Ble";
 import {
   activeFiles,
@@ -34,6 +47,7 @@ import {
   closePanel,
   editPanel,
   notifyPanelReady,
+  subscriptionBridge,
   onDeviceNameChange,
 } from "./src/services/host";
 import {
@@ -69,7 +83,7 @@ type DeviceInfo = {
 };
 
 type Option = { label: string; value: number };
-type TabKey = "record" | "files" | "settings";
+type TabKey = "record" | "files" | "interpretation" | "question" | "settings";
 type AiTab = "transcript" | "summary" | "mindmap";
 const LIVE_WAVE_BARS = [
   18, 31, 24, 46, 29, 58, 38, 67, 42, 54, 33, 62, 40, 71, 35, 57, 27, 49, 22,
@@ -100,7 +114,7 @@ const EMPTY_INFO: DeviceInfo = {
 
 function firstValue(...values: unknown[]) {
   return values.find(
-    (value) => value !== undefined && value !== null && value !== "",
+    (value) => value !== undefined && value !== null && value !== ""
   );
 }
 
@@ -111,7 +125,7 @@ function resolveLaunchProps(props: any) {
     query.connect_status,
     query.isOnline,
     props?.connectStatus,
-    props?.isOnline,
+    props?.isOnline
   );
   const requestedWifiPort = Number(
     firstValue(
@@ -120,32 +134,32 @@ function resolveLaunchProps(props: any) {
       query.tcpPort,
       props?.wifiPort,
       props?.wifi_port,
-      props?.tcpPort,
-    ),
+      props?.tcpPort
+    )
   );
   return {
     mac: String(
       firstValue(query.mac, query.macAddress, props?.mac, props?.macAddress) ||
-        "",
+        ""
     ),
     deviceId: String(
       firstValue(
         query.deviceId,
         query.device_id,
         props?.deviceId,
-        props?.device_id,
-      ) || "",
+        props?.device_id
+      ) || ""
     ),
     deviceName: String(
       firstValue(
         query.deviceName,
         query.device_name,
         props?.deviceName,
-        props?.device_name,
-      ) || "Ai-M8",
+        props?.device_name
+      ) || "Ai-M8"
     ),
     broadcastData: String(
-      firstValue(query.broadcastData, props?.broadcastData) || "",
+      firstValue(query.broadcastData, props?.broadcastData) || ""
     ),
     pid: String(
       firstValue(
@@ -154,10 +168,28 @@ function resolveLaunchProps(props: any) {
         query.deviceProductId,
         props?.pid,
         props?.productId,
-        props?.deviceProductId,
-      ) || "",
+        props?.deviceProductId
+      ) || ""
     ),
     token: String(firstValue(query.token, props?.token) || ""),
+    interpretationToken: String(
+      firstValue(
+        query.interpretationToken,
+        query.interpretation_token,
+        props?.interpretationToken,
+        props?.interpretation_token,
+        query.token,
+        props?.token
+      ) || ""
+    ),
+    interpretationWsUrl: String(
+      firstValue(
+        query.interpretationWsUrl,
+        query.interpretation_ws_url,
+        props?.interpretationWsUrl,
+        props?.interpretation_ws_url
+      ) || interpretationAddress(firstValue(query.domain, props?.domain))
+    ),
     domain: String(firstValue(query.domain, props?.domain) || ""),
     lang: String(firstValue(query.lang, props?.lang) || "zh"),
     wifiHost: String(
@@ -167,8 +199,8 @@ function resolveLaunchProps(props: any) {
         query.tcpHost,
         props?.wifiHost,
         props?.wifi_host,
-        props?.tcpHost,
-      ) || AI_M8_WIFI_DEFAULT.host,
+        props?.tcpHost
+      ) || AI_M8_WIFI_DEFAULT.host
     ),
     wifiPort:
       Number.isInteger(requestedWifiPort) &&
@@ -178,22 +210,6 @@ function resolveLaunchProps(props: any) {
         : AI_M8_WIFI_DEFAULT.port,
     connected: String(status) === "1" || status === true,
   };
-}
-
-function parseBroadcastSn(value: string) {
-  const hex = String(value || "")
-    .replace(/[^0-9a-f]/gi, "")
-    .toUpperCase();
-  const marker = hex.indexOf("350A");
-  if (marker < 0 || marker + 36 > hex.length) return "";
-  const snHex = hex.slice(marker + 16, marker + 36);
-  let text = "";
-  for (let index = 0; index < snHex.length; index += 2) {
-    const code = Number.parseInt(snHex.slice(index, index + 2), 16);
-    if (code < 0x20 || code > 0x7e) return "";
-    text += String.fromCharCode(code);
-  }
-  return text;
 }
 
 function formatClock(seconds = 0) {
@@ -221,10 +237,10 @@ function formatFileDate(fileName: string) {
   if (!/^\d{14}$/.test(fileName)) return fileName;
   return `${fileName.slice(0, 4)}-${fileName.slice(4, 6)}-${fileName.slice(
     6,
-    8,
+    8
   )} ${fileName.slice(8, 10)}:${fileName.slice(10, 12)}:${fileName.slice(
     12,
-    14,
+    14
   )}`;
 }
 
@@ -342,18 +358,28 @@ export default function App(props: any) {
       launch.mac,
       launch.wifiHost,
       launch.wifiPort,
-    ],
+    ]
   );
   const mountedRef = useRef(true);
   const recordingWaveProgress = useRef(new Animated.Value(0)).current;
   const initialConnectAttemptedRef = useRef(false);
   const playerRef = useRef<any>(null);
+  const playerEndedRef = useRef(false);
   const recordBaseRef = useRef(0);
   const recordStartedAtRef = useRef<number | null>(null);
   const downloadQueueRef = useRef<DeviceFile[]>([]);
   const downloadRunningRef = useRef(false);
+  const downloadDrainRef = useRef<Promise<void>>(Promise.resolve());
+  const transferSwitchRef = useRef(false);
+  const wifiCloseFailedRef = useRef(false);
+  const queuePausedRef = useRef(false);
+  const activeDownloadRef = useRef("");
+  const downloadStatsRef = useRef<any>(null);
   const downloadedPathsRef = useRef<Record<string, string>>({});
   const autoDownloadRef = useRef(false);
+  const autoDownloadPausedRef = useRef(false);
+  const skippedAutoDownloadsRef = useRef(new Set<string>());
+  const downloadCancellingRef = useRef(false);
   const deleteAfterDownloadRef = useRef(false);
   const localFilesRef = useRef<Record<string, DeviceFile>>({});
   const trashedFilesRef = useRef<
@@ -363,7 +389,7 @@ export default function App(props: any) {
   const selectionModeRef = useRef(false);
   const devicePersistedRef = useRef(false);
   const [connected, setConnected] = useState(
-    Platform.OS === "android" ? false : launch.connected,
+    Platform.OS === "android" ? false : launch.connected
   );
   const [wifiTransfer, setWifiTransfer] = useState<{
     state: string;
@@ -373,6 +399,15 @@ export default function App(props: any) {
   const [deviceTitle, setDeviceTitle] = useState(launch.deviceName || "Ai-M8");
   const [tab, setTab] = useState<TabKey>("files");
   const [info, setInfo] = useState<DeviceInfo>(EMPTY_INFO);
+  const [subscriptionParams, setSubscriptionParams] = useState<Record<
+    string,
+    unknown
+  > | null>(null);
+  const [manufactureIdentity, setManufactureIdentity] = useState<{
+    client: typeof client;
+    sn: string;
+    manufacture: string;
+  } | null>(null);
   const [files, setFiles] = useState<DeviceFile[]>([]);
   const [deviceFileNames, setDeviceFileNames] = useState<
     Record<string, boolean>
@@ -384,6 +419,14 @@ export default function App(props: any) {
   const [refreshing, setRefreshing] = useState(false);
   const [action, setAction] = useState("");
   const [notice, setNotice] = useState("");
+  const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(
+    () => () => {
+      if (noticeTimer.current) clearTimeout(noticeTimer.current);
+    },
+    []
+  );
   const [downloadProgress, setDownloadProgress] = useState<
     Record<string, number>
   >({});
@@ -391,9 +434,40 @@ export default function App(props: any) {
     Record<string, string>
   >({});
   const [autoDownload, setAutoDownload] = useState(false);
+  const [transferConfirm, setTransferConfirmState] = useState<TransferConfirmation | null>(null);
+  const [transferStep, setTransferStep] = useState("");
+  const [queueError, setQueueError] = useState("");
+  const downloadCompletedRef = useRef(0);
+  const downloadCleanupFailedRef = useRef(0);
+  function setTransferConfirm(request: TransferConfirmation | null) {
+    setTransferStep("");
+    setTransferConfirmState(request);
+  }
+  const [autoDownloadPaused, setAutoDownloadPaused] = useState(false);
   const [deleteAfterDownload, setDeleteAfterDownload] = useState(false);
-  const [downloadQueueCount, setDownloadQueueCount] = useState(0);
+  const [downloadQueue, setDownloadQueue] = useState<DeviceFile[]>([]);
+  const downloadQueueCount = downloadQueue.length;
+  const [queuePaused, setQueuePaused] = useState(false);
+  const [switchingTransfer, setSwitchingTransfer] = useState(false);
   const [activeDownloadName, setActiveDownloadName] = useState("");
+  const [downloadStats, setDownloadStats] = useState<{
+    fileName: string; received: number; total: number; speed: number;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!activeDownloadName) return;
+    const timer = setInterval(() => {
+      const current = downloadStatsRef.current;
+      if (!current || current.fileName !== activeDownloadName) return;
+      setDownloadStats({
+        fileName: current.fileName,
+        received: current.received,
+        total: current.total,
+        speed: current.meter.sample(current.received),
+      });
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [activeDownloadName]);
   const [fileAliases, setFileAliases] = useState<Record<string, string>>({});
   const [folders, setFolders] = useState<Folder[]>([]);
   const [folderAssignments, setFolderAssignments] = useState<
@@ -403,13 +477,11 @@ export default function App(props: any) {
     Record<string, DeviceFile & { deletedAt: number }>
   >({});
   const [dismissedFiles, setDismissedFiles] = useState<Record<string, boolean>>(
-    {},
-  );
-  const [importCandidates, setImportCandidates] = useState<DeviceFile[] | null>(
-    null,
+    {}
   );
   const [fileLocation, setFileLocation] = useState("all");
   const [folderDrawerVisible, setFolderDrawerVisible] = useState(false);
+  const phoneImportPending = useRef(false);
   const [folderDialog, setFolderDialog] = useState<Folder | "new" | null>(null);
   const [folderDraft, setFolderDraft] = useState("");
   const [moveFiles, setMoveFiles] = useState<DeviceFile[] | null>(null);
@@ -418,7 +490,7 @@ export default function App(props: any) {
   const [sortNewestFirst, setSortNewestFirst] = useState(true);
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedFiles, setSelectedFiles] = useState<Record<string, boolean>>(
-    {},
+    {}
   );
   const [detailFile, setDetailFile] = useState<DeviceFile | null>(null);
   const [renameFile, setRenameFile] = useState<DeviceFile | null>(null);
@@ -434,14 +506,25 @@ export default function App(props: any) {
   const [playerDuration, setPlayerDuration] = useState(0);
   const [playerPosition, setPlayerPosition] = useState(0);
 
+  useEffect(() => {
+    if (!playingFile || playerPaused || aiWorkspace || tab === "question")
+      return;
+    return pollPlaybackPosition(
+      () => playerRef.current,
+      (position: number) => setPlayerPosition(position)
+    );
+  }, [playingFile?.fileName, playerPaused, aiWorkspace, tab]);
+
   const busy = Boolean(action);
   const downloading = Boolean(activeDownloadName);
   const recording = recordState === 1;
   const paused = recordState === 2;
   const wifiReady = wifiTransfer.state === "ready";
   const wifiBusy = ["opening", "connecting", "closing"].includes(
-    wifiTransfer.state,
+    wifiTransfer.state
   );
+  const operationStatusRef = useRef({ busy, wifiBusy, recordState });
+  operationStatusRef.current = { busy, wifiBusy, recordState };
   const playerMax = Math.max(1, playerDuration);
   const playerDisplayPosition = Math.min(playerPosition, playerMax);
   const visibleFiles = useMemo(() => {
@@ -454,7 +537,7 @@ export default function App(props: any) {
             trashedFiles,
             fileLocation,
             folderAssignments,
-            dismissedFiles,
+            dismissedFiles
           );
     return available
       .filter((file) => {
@@ -471,7 +554,7 @@ export default function App(props: any) {
       .sort((left, right) =>
         sortNewestFirst
           ? right.fileName.localeCompare(left.fileName)
-          : left.fileName.localeCompare(right.fileName),
+          : left.fileName.localeCompare(right.fileName)
       );
   }, [
     dismissedFiles,
@@ -484,20 +567,79 @@ export default function App(props: any) {
     sortNewestFirst,
     trashedFiles,
   ]);
-  const deviceSn = useMemo(
-    () => parseBroadcastSn(launch.broadcastData),
-    [launch.broadcastData],
-  );
+  const manufactureCacheKey = `ainote.manufacture.v1.${
+    launch.mac || launch.deviceId
+  }`;
+  const cachedManufacture = useMemo(() => {
+    const value = readStoredJson(manufactureCacheKey);
+    return /^[0-9a-f]{36}$/i.test(value.manufacture || "") &&
+      typeof value.sn === "string" &&
+      value.sn.length === 10
+      ? value
+      : null;
+  }, [manufactureCacheKey]);
+  const currentManufacture =
+    manufactureIdentity?.client === client
+      ? manufactureIdentity
+      : cachedManufacture;
+  const deviceSn = currentManufacture?.sn || "";
+
+  function rememberManufacture(identity: { sn: string; manufacture: string }) {
+    setManufactureIdentity({ client, ...identity });
+    try {
+      NativeLocalStorage?.setItem(
+        manufactureCacheKey,
+        JSON.stringify({ sn: identity.sn, manufacture: identity.manufacture })
+      );
+    } catch (error) {
+      console.warn("[AiNotePanel] manufacture cache failed", error);
+    }
+  }
+
+  useEffect(() => {
+    if (
+      tab !== "settings" ||
+      !connected ||
+      busy ||
+      downloading ||
+      recordState !== 0 ||
+      wifiBusy ||
+      deviceSn
+    )
+      return;
+    let cancelled = false;
+    void client
+      .queryManufacture()
+      .then((identity) => {
+        if (!cancelled && mountedRef.current) rememberManufacture(identity);
+      })
+      .catch((error) => {
+        if (!cancelled)
+          console.warn("[AiNotePanel] manufacture query failed", error);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    client,
+    tab,
+    connected,
+    busy,
+    downloading,
+    recordState,
+    wifiBusy,
+    deviceSn,
+  ]);
   const deviceFileCount = Object.keys(deviceFileNames).length;
   const selectedCount = getSelectedDeviceFiles().length;
   const selectedDeviceCount = visibleFiles.filter(
-    (file) => selectedFiles[file.fileName],
+    (file) => selectedFiles[file.fileName]
   ).length;
   const selectedDownloadCount = files.filter(
     (file) =>
       selectedFiles[file.fileName] &&
       deviceFileNames[file.fileName] &&
-      !downloadedPaths[file.fileName],
+      !downloadedPaths[file.fileName]
   ).length;
   const allVisibleSelected =
     visibleFiles.length > 0 &&
@@ -518,7 +660,7 @@ export default function App(props: any) {
     nextFolders: Folder[],
     nextAssignments: Record<string, string>,
     nextTrash: Record<string, DeviceFile & { deletedAt: number }>,
-    nextDismissed = dismissedFiles,
+    nextDismissed = dismissedFiles
   ) {
     trashedFilesRef.current = nextTrash;
     dismissedFilesRef.current = nextDismissed;
@@ -534,7 +676,7 @@ export default function App(props: any) {
           assignments: nextAssignments,
           trash: nextTrash,
           dismissed: nextDismissed,
-        }),
+        })
       );
     } catch (error) {
       console.warn("[AiNotePanel] file organization was not saved", error);
@@ -550,24 +692,40 @@ export default function App(props: any) {
     setFiles((previous) =>
       previous
         .map((file) =>
-          file.fileName === fileName ? { ...file, onDevice: false } : file,
+          file.fileName === fileName ? { ...file, onDevice: false } : file
         )
         .filter(
           (file) =>
-            file.onDevice !== false ||
-            downloadedPathsRef.current[file.fileName],
-        ),
+            file.onDevice !== false || downloadedPathsRef.current[file.fileName]
+        )
     );
   }
 
   function showNotice(message: string) {
     if (!mountedRef.current) return;
+    if (noticeTimer.current) clearTimeout(noticeTimer.current);
     setNotice(message);
-    setTimeout(() => mountedRef.current && setNotice(""), 2800);
+    noticeTimer.current = setTimeout(() => {
+      noticeTimer.current = null;
+      if (mountedRef.current) setNotice("");
+    }, 4000);
+  }
+
+  function dismissNotice() {
+    if (noticeTimer.current) clearTimeout(noticeTimer.current);
+    noticeTimer.current = null;
+    setNotice("");
   }
 
   async function runAction(name: string, operation: () => Promise<void>) {
-    if (busy) return;
+    if (downloadCancellingRef.current) {
+      showNotice("正在停止下载，请稍候再试");
+      return;
+    }
+    if (busy) {
+      showNotice("正在处理上一项操作，请稍候");
+      return;
+    }
     setAction(name);
     try {
       await operation();
@@ -604,8 +762,8 @@ export default function App(props: any) {
     const entries = await Promise.all(
       deviceFiles.map(
         async (file) =>
-          [file.fileName, await client.findLocalFile(file)] as const,
-      ),
+          [file.fileName, await client.findLocalFile(file)] as const
+      )
     );
     const next = { ...downloadedPathsRef.current };
     entries.forEach(([fileName, path]) => {
@@ -616,81 +774,128 @@ export default function App(props: any) {
     return next;
   }
 
+  function downloadProgressListener(file: DeviceFile) {
+    const current = {
+      fileName: file.fileName, received: 0, total: file.size,
+      meter: createDownloadSpeedMeter(),
+    };
+    downloadStatsRef.current = current;
+    setDownloadStats(null);
+    return ({ progress, received, total }: { progress: number; received: number; total: number }) => {
+      if (!mountedRef.current || downloadStatsRef.current !== current) return;
+      current.received = received;
+      current.total = total;
+      setDownloadProgress((previous) => previous[file.fileName] === progress
+        ? previous : { ...previous, [file.fileName]: progress });
+    };
+  }
+
+  function downloadStatusText(fileName: string) {
+    if (!downloadStats || downloadStats.fileName !== fileName) return "正在准备下载";
+    return `${formatDownloadSpeed(downloadStats.speed)} · ${formatSize(downloadStats.received)} / ${formatSize(downloadStats.total)}`;
+  }
+
   function enqueueDownloads(deviceFiles: DeviceFile[], prioritize = false) {
+    if (downloadCancellingRef.current) {
+      if (prioritize) showNotice("正在停止下载，请稍候再试");
+      return;
+    }
     const queuedNames = new Set(
-      downloadQueueRef.current.map((file) => file.fileName),
+      downloadQueueRef.current.map((file) => file.fileName)
     );
-    if (activeDownloadName) queuedNames.add(activeDownloadName);
-    const additions = deviceFiles.filter(
-      (file) =>
-        !downloadedPathsRef.current[file.fileName] &&
-        !queuedNames.has(file.fileName),
-    );
-    if (!additions.length) return;
-    downloadQueueRef.current = prioritize
-      ? [...additions, ...downloadQueueRef.current]
-      : [...downloadQueueRef.current, ...additions];
-    setDownloadQueueCount(downloadQueueRef.current.length);
+    if (activeDownloadRef.current) queuedNames.add(activeDownloadRef.current);
+    const additions = deviceFiles.filter((file) => {
+      if (downloadedPathsRef.current[file.fileName] || queuedNames.has(file.fileName)) return false;
+      queuedNames.add(file.fileName);
+      return true;
+    });
+    if (!additions.length) {
+      if (prioritize) showNotice(queuePausedRef.current ? "文件已在暂停队列中，点击“继续下载”恢复" : "文件已在下载队列中或已保存到手机");
+      return;
+    }
+    downloadQueueRef.current = [...downloadQueueRef.current, ...additions];
+    setDownloadQueue([...downloadQueueRef.current]);
+    if (prioritize) showNotice(queuePausedRef.current
+      ? `已加入 ${additions.length} 条录音，队列已暂停，可点击“继续下载”`
+      : `已加入 ${additions.length} 条录音，将按顺序下载`);
     void processDownloadQueue();
   }
 
   async function processDownloadQueue() {
-    if (downloadRunningRef.current) return;
+    if (downloadRunningRef.current || transferSwitchRef.current ||
+        downloadCancellingRef.current || queuePausedRef.current) return;
     downloadRunningRef.current = true;
+    let resolveDrain!: () => void;
+    downloadDrainRef.current = new Promise<void>((resolve) => { resolveDrain = resolve; });
     try {
-      while (downloadQueueRef.current.length && mountedRef.current) {
+      while (downloadQueueRef.current.length && mountedRef.current &&
+             !transferSwitchRef.current && !downloadCancellingRef.current && !queuePausedRef.current) {
         const file = downloadQueueRef.current[0];
+        activeDownloadRef.current = file.fileName;
         setActiveDownloadName(file.fileName);
-        setDownloadQueueCount(downloadQueueRef.current.length);
+        setDownloadProgress((previous) => ({ ...previous, [file.fileName]: 0 }));
+        let completed = false;
         try {
           const result = await client.downloadFile(
             file,
-            ({ progress }: { progress: number }) => {
-              if (mountedRef.current) {
-                setDownloadProgress((previous) =>
-                  previous[file.fileName] === progress
-                    ? previous
-                    : { ...previous, [file.fileName]: progress },
-                );
-              }
-            },
+            downloadProgressListener(file)
           );
           storeDownloadedPaths({
             ...downloadedPathsRef.current,
             [file.fileName]: result.path,
           });
           persistLocalFile(file);
+          completed = true;
+          downloadCompletedRef.current += 1;
           setDownloadProgress((previous) => ({
             ...previous,
             [file.fileName]: 100,
           }));
           if (deleteAfterDownloadRef.current) {
-            await client.deleteFile(file.fileName);
-            markDeviceFileDeleted(file.fileName);
+            try {
+              await client.deleteFile(file.fileName);
+              markDeviceFileDeleted(file.fileName);
+            } catch (_) {
+              downloadCleanupFailedRef.current += 1;
+              showNotice("录音已保存到手机，设备原件未能清理，其他下载将继续");
+            }
           }
         } catch (error: any) {
           if (error?.message !== "下载已取消") {
             showNotice(error?.message || "文件下载失败");
-          }
-          if (!client.isConnected()) {
-            downloadQueueRef.current = [];
+            setQueueError("下载中断，请检查设备连接后继续；未完成的录音将重新下载。");
+            autoDownloadPausedRef.current = true;
+            setAutoDownloadPaused(true);
+            queuePausedRef.current = true;
+            setQueuePaused(true);
           }
         } finally {
-          downloadQueueRef.current = downloadQueueRef.current.filter(
-            (item) => item.fileName !== file.fileName,
-          );
-          setDownloadQueueCount(downloadQueueRef.current.length);
+          if (completed || (!transferSwitchRef.current && !queuePausedRef.current)) {
+            downloadQueueRef.current = downloadQueueRef.current.filter(
+              (item) => item.fileName !== file.fileName
+            );
+          }
+          setDownloadQueue([...downloadQueueRef.current]);
+          activeDownloadRef.current = "";
+          downloadStatsRef.current = null;
+          setDownloadStats(null);
           setActiveDownloadName("");
         }
       }
     } finally {
       downloadRunningRef.current = false;
+      resolveDrain();
+      if (!downloadQueueRef.current.length && !downloadCancellingRef.current && !transferSwitchRef.current && downloadCompletedRef.current && mountedRef.current) {
+        showNotice(`已下载 ${downloadCompletedRef.current} 条录音${downloadCleanupFailedRef.current ? `，其中 ${downloadCleanupFailedRef.current} 条设备原件未清理` : ""}`);
+        downloadCompletedRef.current = 0;
+        downloadCleanupFailedRef.current = 0;
+      }
     }
   }
 
   async function refreshDevice(silent = false) {
-    if (!silent && (downloading || downloadRunningRef.current)) {
-      showNotice("文件传输完成后再刷新设备");
+    if (downloading || downloadRunningRef.current || downloadCancellingRef.current) {
+      if (!silent) showNotice("正在下载录音，请完成或取消下载后再刷新");
       return;
     }
     if (!client.isConnected()) {
@@ -713,26 +918,26 @@ export default function App(props: any) {
         applyRecordingState(
           recordingInfo.state,
           Number(recordingInfo.file?.duration || 0),
-          recordingInfo.file?.fileName || "",
+          recordingInfo.file?.fileName || ""
         );
       }
       if (filesResult.status === "fulfilled") {
         const remoteFiles = filesResult.value
           .map((file: DeviceFile) => ({ ...file, onDevice: true }))
           .sort((left: DeviceFile, right: DeviceFile) =>
-            right.fileName.localeCompare(left.fileName),
+            right.fileName.localeCompare(left.fileName)
           );
         setDeviceFileNames(
           Object.fromEntries(
-            remoteFiles.map((file: DeviceFile) => [file.fileName, true]),
-          ),
+            remoteFiles.map((file: DeviceFile) => [file.fileName, true])
+          )
         );
         const merged = new Map<string, DeviceFile>();
         Object.values(localFilesRef.current).forEach((file) =>
-          merged.set(file.fileName, { ...file, onDevice: false }),
+          merged.set(file.fileName, { ...file, onDevice: false })
         );
         remoteFiles.forEach((file: DeviceFile) =>
-          merged.set(file.fileName, file),
+          merged.set(file.fileName, file)
         );
         const mergedFiles = Array.from(merged.values());
         setFiles(mergedFiles);
@@ -740,6 +945,8 @@ export default function App(props: any) {
         if (!mountedRef.current || !client.isSessionCurrent(version)) return;
         if (
           autoDownloadRef.current &&
+          !autoDownloadPausedRef.current &&
+          !transferSwitchRef.current &&
           recordingResult.status === "fulfilled" &&
           recordingResult.value.state === 0
         ) {
@@ -748,15 +955,16 @@ export default function App(props: any) {
               (file: DeviceFile) =>
                 !localPaths[file.fileName] &&
                 !trashedFilesRef.current[file.fileName] &&
-                !dismissedFilesRef.current[file.fileName],
-            ),
+                !dismissedFilesRef.current[file.fileName]
+                && !skippedAutoDownloadsRef.current.has(file.fileName)
+            )
           );
         }
       }
       const failure = [filesResult, infoResult, recordingResult].find(
         (result) =>
           result.status === "rejected" &&
-          result.reason?.code !== "BLE_SESSION_CHANGED",
+          result.reason?.code !== "BLE_SESSION_CHANGED"
       );
       if (!silent && failure?.status === "rejected")
         showNotice(failure.reason?.message || "设备状态刷新失败");
@@ -793,7 +1001,7 @@ export default function App(props: any) {
           applyRecordingState(
             next.state,
             Number(next.file?.duration || 0),
-            next.file?.fileName || "",
+            next.file?.fileName || ""
           );
           if (frame.command === COMMAND.STOP_RECORDING) {
             setTimeout(() => void refreshDevice(true), 700);
@@ -829,10 +1037,10 @@ export default function App(props: any) {
       setAutoDownload(nextAutoDownload);
       setFileAliases(readStoredJson(FILE_ALIASES_KEY));
       const organization = readStoredJson(
-        `${ORGANIZATION_KEY}.${launch.deviceId || launch.mac}`,
+        `${ORGANIZATION_KEY}.${launch.deviceId || launch.mac}`
       );
       setFolders(
-        Array.isArray(organization.folders) ? organization.folders : [],
+        Array.isArray(organization.folders) ? organization.folders : []
       );
       setFolderAssignments(organization.assignments || {});
       trashedFilesRef.current = organization.trash || {};
@@ -934,7 +1142,7 @@ export default function App(props: any) {
       const startedAt = recordStartedAtRef.current;
       if (startedAt === null) return;
       setRecordSeconds(
-        recordBaseRef.current + Math.floor((Date.now() - startedAt) / 1000),
+        recordBaseRef.current + Math.floor((Date.now() - startedAt) / 1000)
       );
     }, 250);
     return () => clearInterval(timer);
@@ -952,7 +1160,7 @@ export default function App(props: any) {
         duration: 1100,
         easing: Easing.linear,
         useNativeDriver: false,
-      }),
+      })
     );
     animation.start();
     return () => animation.stop();
@@ -962,19 +1170,11 @@ export default function App(props: any) {
     applyRecordingState(
       result.state,
       Number(result.file?.duration || 0),
-      result.file?.fileName || "",
+      result.file?.fileName || ""
     );
   }
 
   function startRecording() {
-    if (wifiReady || wifiBusy) {
-      showNotice("关闭 Wi-Fi 快传后再开始录音");
-      return;
-    }
-    if (downloading) {
-      showNotice("文件传输完成后才能开始录音");
-      return;
-    }
     if (info.battery > 0 && info.battery < 10) {
       showNotice("设备电量过低，暂不能开始录音");
       return;
@@ -983,8 +1183,44 @@ export default function App(props: any) {
       showNotice("设备剩余空间不足");
       return;
     }
+    if (wifiTransfer.state !== "idle" || downloading) {
+      setTransferConfirm({
+        title: wifiReady || wifiBusy ? "关闭快传并开始录音？" : "暂停下载并开始录音？",
+        message: "下载任务会保留。开始录音前将暂停传输并关闭 Wi-Fi 快传，录音结束后可继续下载。",
+        cancelLabel: wifiReady || wifiBusy ? "保留快传" : "继续下载",
+        confirmLabel: "开始录音",
+        onConfirm: async () => {
+          if (transferSwitchRef.current || downloadCancellingRef.current || operationStatusRef.current.wifiBusy || operationStatusRef.current.busy)
+            throw new Error("设备正在处理上一项操作，请稍后重试");
+          transferSwitchRef.current = true;
+          queuePausedRef.current = true;
+          setQueuePaused(true);
+          autoDownloadPausedRef.current = true;
+          setAutoDownloadPaused(true);
+          setAction("record");
+          try {
+            setTransferStep("正在暂停下载");
+            const drain = downloadDrainRef.current;
+            if (downloadRunningRef.current) await client.cancelDownload();
+            await drain;
+            setTransferStep("正在关闭 Wi-Fi 快传");
+            wifiCloseFailedRef.current = true;
+            await client.closeWifiTransport();
+            wifiCloseFailedRef.current = false;
+            setTransferStep("正在开始录音");
+            applyRecordingResult(await client.startRecording());
+            setTab("record");
+          } finally {
+            transferSwitchRef.current = false;
+            setAction("");
+          }
+        },
+      });
+      return;
+    }
     void runAction("record", async () => {
       applyRecordingResult(await client.startRecording());
+      setTab("record");
     });
   }
 
@@ -1009,8 +1245,8 @@ export default function App(props: any) {
   }
 
   function openRecorder() {
-    setTab("record");
     if (recordState === 0) startRecording();
+    else setTab("record");
   }
 
   function reconnect() {
@@ -1019,59 +1255,244 @@ export default function App(props: any) {
     });
   }
 
-  function toggleWifiTransfer() {
-    if (recordState !== 0) {
-      showNotice("停止录音后再使用 Wi-Fi 快传");
+  function requestPanelClose() {
+    if (tab === "settings") { setTab("files"); return; }
+    if (transferSwitchRef.current || downloadCancellingRef.current) {
+      showNotice("正在切换传输状态，请完成后再退出");
       return;
     }
-    if (downloading) {
-      showNotice("文件传输完成后再切换 Wi-Fi 快传");
+    if (!downloadQueueRef.current.length && !downloadRunningRef.current) {
+      closePanel(launch.deviceId);
       return;
     }
-    void runAction("wifi", async () => {
-      if (wifiReady) {
-        await client.closeWifiTransport();
-        showNotice("Wi-Fi 快传已关闭");
-      } else {
-        await client.openWifiTransport();
-        showNotice("Wi-Fi 快传已连接");
-      }
+    setTransferConfirm({
+      title: "停止下载并退出？",
+      message: "已下载的录音会保留。本次待下载队列不会保存，未完成的文件需下次重新选择下载。",
+      cancelLabel: "留在页面",
+      confirmLabel: "停止并退出",
+      onConfirm: async () => {
+        if (transferSwitchRef.current || downloadCancellingRef.current)
+          throw new Error("正在切换传输状态，请稍后重试");
+        setTransferStep("正在停止下载");
+        queuePausedRef.current = true;
+        setQueuePaused(true);
+        autoDownloadPausedRef.current = true;
+        setAutoDownloadPaused(true);
+        const drain = downloadDrainRef.current;
+        if (downloadRunningRef.current) await client.cancelDownload();
+        await drain;
+        downloadQueueRef.current = [];
+        setDownloadQueue([]);
+        closePanel(launch.deviceId);
+      },
     });
+  }
+
+  function resumeDownloadQueue() {
+    if (recordState !== 0) {
+      requestDownloads([...downloadQueueRef.current]);
+      return;
+    }
+    if (transferSwitchRef.current || downloadCancellingRef.current) {
+      showNotice("正在切换传输状态，请稍候");
+      return;
+    }
+    setQueueError("");
+    queuePausedRef.current = false;
+    setQueuePaused(false);
+    void processDownloadQueue();
+  }
+
+  function toggleWifiTransfer() {
+    if (busy || wifiBusy || transferSwitchRef.current || downloadCancellingRef.current) {
+      showNotice("正在处理，请稍候再试");
+      return;
+    }
+    const closeRequested = wifiReady || wifiCloseFailedRef.current;
+    let recordingSaved = false;
+    const switchTransport = async () => {
+      if (transferSwitchRef.current || downloadCancellingRef.current)
+        throw new Error("正在处理上一项操作，请稍后重试");
+      transferSwitchRef.current = true;
+      setSwitchingTransfer(true);
+      setAction("wifi");
+      const stopRecordingOnly = recordState !== 0;
+      if (stopRecordingOnly) {
+        // Suppress the delayed refresh triggered by STOP_RECORDING as well.
+        autoDownloadPausedRef.current = true;
+        setAutoDownloadPaused(true);
+        queuePausedRef.current = true;
+        setQueuePaused(true);
+      }
+      try {
+        setTransferStep("正在暂停传输");
+        // Retain the current item and wait for the old worker to exit before switching.
+        const drain = downloadDrainRef.current;
+        if (downloadRunningRef.current) await client.cancelDownload();
+        await drain;
+        if (!mountedRef.current) return;
+        if (stopRecordingOnly && !recordingSaved && operationStatusRef.current.recordState !== 0) {
+          setTransferStep("正在保存录音");
+          const result = await client.stopRecording();
+          applyRecordingResult(result);
+          recordingSaved = true;
+        }
+        if (stopRecordingOnly) {
+          setTransferStep("正在更新录音列表");
+          const remoteFiles = await client.queryFileList();
+          setDeviceFileNames(Object.fromEntries(remoteFiles.map((item: DeviceFile) => [item.fileName, true])));
+          setFiles((previous) => {
+            const merged = new Map(previous.map((item) => [item.fileName, item]));
+            remoteFiles.forEach((item: DeviceFile) => merged.set(item.fileName, { ...item, onDevice: true }));
+            return Array.from(merged.values());
+          });
+        }
+        if (closeRequested) {
+          setTransferStep("正在关闭 Wi-Fi 快传");
+          wifiCloseFailedRef.current = true;
+          await client.closeWifiTransport();
+          wifiCloseFailedRef.current = false;
+          showNotice(downloadQueueRef.current.length && !stopRecordingOnly
+            ? "已切换到蓝牙，队列将继续下载" : "Wi-Fi 快传已关闭");
+        } else {
+          setTransferStep("正在连接设备热点");
+          await client.openWifiTransport();
+          showNotice(stopRecordingOnly
+            ? "录音已保存，Wi-Fi 快传已连接，请选择文件下载"
+            : downloadQueueRef.current.length
+            ? "Wi-Fi 快传已连接，队列将继续下载" : "Wi-Fi 快传已连接");
+        }
+        const pauseExistingQueue = stopRecordingOnly && downloadQueueRef.current.length > 0;
+        queuePausedRef.current = pauseExistingQueue;
+        setQueuePaused(pauseExistingQueue);
+        setQueueError("");
+        setTab("files");
+      } catch (error: any) {
+        queuePausedRef.current = true;
+        setQueuePaused(true);
+        const message = recordingSaved
+          ? "录音已保存，但快传连接未完成。可重试连接，不会重复结束录音。"
+          : closeRequested ? "快传未能关闭，请检查连接后重试。下载任务已保留。"
+          : "快传连接失败，请检查设备连接后重试。下载任务已保留。";
+        setQueueError(message);
+        throw new Error(message);
+      } finally {
+        transferSwitchRef.current = false;
+        if (mountedRef.current) {
+          setSwitchingTransfer(false);
+          setAction("");
+          if (!stopRecordingOnly) void processDownloadQueue();
+        }
+      }
+    };
+    if (recordState !== 0) {
+      setTransferConfirm({
+        title: "结束录音并开启快传？",
+        message: "将保存当前录音并连接 Wi-Fi，之后可自行选择文件下载。",
+        cancelLabel: "继续录音",
+        confirmLabel: "结束并开启",
+        onConfirm: switchTransport,
+      });
+    } else {
+      void switchTransport().catch((error) => showNotice(error.message));
+    }
   }
 
   function downloadFile(file: DeviceFile) {
-    if (recordState !== 0) {
-      showNotice("停止录音后才能下载文件");
-      return;
-    }
-    enqueueDownloads([file], true);
+    requestDownloads([file]);
   }
 
-  function cancelDownload(fileName: string) {
-    downloadQueueRef.current = [];
-    setDownloadQueueCount(0);
-    setActiveDownloadName("");
-    setDownloadProgress((previous) => {
-      const next = { ...previous };
-      delete next[fileName];
-      return next;
-    });
-    showNotice("下载已取消");
-    void client.cancelDownload().catch(() => undefined);
+  function requestDownloads(selected: DeviceFile[]) {
+    if (recordState !== 0) {
+      let recordingSaved = false;
+      setTransferConfirm({
+        title: "结束录音并下载？",
+        message: `将先保存当前录音，再下载所选的 ${selected.length} 条录音。`,
+        cancelLabel: "继续录音",
+        confirmLabel: "结束并下载",
+        onConfirm: async () => {
+          if (transferSwitchRef.current || downloadCancellingRef.current || operationStatusRef.current.busy)
+            throw new Error("设备正在处理上一项操作，请稍后重试");
+          transferSwitchRef.current = true;
+          autoDownloadPausedRef.current = true;
+          setAutoDownloadPaused(true);
+          setAction("stop");
+          try {
+            setTransferStep("正在保存录音");
+            if (!recordingSaved && operationStatusRef.current.recordState !== 0) {
+              applyRecordingResult(await client.stopRecording());
+              recordingSaved = true;
+            }
+            setTransferStep("正在准备下载文件");
+            const remoteFiles = await client.queryFileList();
+            const latest = selected.map((file) =>
+              remoteFiles.find((item: DeviceFile) => item.fileName === file.fileName) || file);
+            queuePausedRef.current = false;
+            setQueuePaused(false);
+            setQueueError("");
+            enqueueDownloads(latest, true);
+            leaveSelectionMode();
+            setAiWorkspace(null);
+            setTab("files");
+          } catch (_) {
+            throw new Error(recordingSaved
+              ? "录音已保存，但下载准备未完成，请重试。"
+              : "录音未能结束，请检查设备连接后重试。");
+          } finally {
+            transferSwitchRef.current = false;
+            setAction("");
+          }
+          void processDownloadQueue();
+        },
+      });
+      return;
+    }
+    enqueueDownloads(selected, true);
+    leaveSelectionMode();
+  }
+
+  function cancelDownload(fileName: string, all = false) {
+    if (all) {
+      autoDownloadPausedRef.current = true;
+      setAutoDownloadPaused(true);
+      downloadCompletedRef.current = 0;
+      downloadCleanupFailedRef.current = 0;
+      setQueueError("");
+    } else {
+      skippedAutoDownloadsRef.current.add(fileName);
+    }
+    downloadQueueRef.current = all ? [] : downloadQueueRef.current.filter(
+      (file) => file.fileName !== fileName
+    );
+    setDownloadQueue([...downloadQueueRef.current]);
+    showNotice(all ? "已取消全部下载，自动下载已暂停" : "已取消这条录音的下载");
+    if (downloadCancellingRef.current || (!all && activeDownloadRef.current !== fileName)) return;
+    if (!downloadRunningRef.current) return;
+    downloadCancellingRef.current = true;
+    const drain = downloadDrainRef.current;
+    void (async () => {
+      try {
+        await client.cancelDownload();
+        await drain;
+      } finally {
+        downloadCancellingRef.current = false;
+        if (mountedRef.current) void processDownloadQueue();
+      }
+    })().catch(() => showNotice("停止下载失败，请重试"));
   }
 
   function confirmDelete(file: DeviceFile) {
     if (
-      downloading ||
+      downloading || downloadQueueRef.current.some((item) => item.fileName === file.fileName) ||
       (recordState !== 0 && file.fileName === currentFileName)
     ) {
-      showNotice("当前录音或下载中的文件不能移入回收站");
+      showNotice("请先结束录音或将这条文件移出下载队列");
       return;
     }
     storeOrganization(
       folders,
       folderAssignments,
-      trashFiles(trashedFiles, [file]),
+      trashFiles(trashedFiles, [file])
     );
     showNotice("已移入回收站");
   }
@@ -1088,10 +1509,10 @@ export default function App(props: any) {
     storeOrganization(
       folders,
       folderAssignments,
-      restoreFiles(trashedFiles, names),
+      restoreFiles(trashedFiles, names)
     );
     showNotice(
-      names.length > 1 ? `已恢复 ${names.length} 条录音` : "已恢复录音",
+      names.length > 1 ? `已恢复 ${names.length} 条录音` : "已恢复录音"
     );
   }
 
@@ -1123,13 +1544,13 @@ export default function App(props: any) {
                 localFilesRef.current = nextLocal;
                 NativeLocalStorage?.setItem(
                   LOCAL_FILES_KEY,
-                  JSON.stringify(nextLocal),
+                  JSON.stringify(nextLocal)
                 );
                 const nextPaths = { ...downloadedPathsRef.current };
                 delete nextPaths[file.fileName];
                 storeDownloadedPaths(nextPaths);
                 setFiles((previous) =>
-                  previous.filter((entry) => entry.fileName !== file.fileName),
+                  previous.filter((entry) => entry.fileName !== file.fileName)
                 );
                 delete nextTrash[file.fileName];
                 delete nextAssignments[file.fileName];
@@ -1138,43 +1559,48 @@ export default function App(props: any) {
                   folders,
                   { ...nextAssignments },
                   { ...nextTrash },
-                  { ...nextDismissed },
+                  { ...nextDismissed }
                 );
               }
               leaveSelectionMode();
               showNotice("已永久删除");
             }),
         },
-      ],
+      ]
     );
   }
 
-  function browseDeviceFiles() {
-    if (recordState !== 0 || downloading)
-      return showNotice("录音或下载结束后再导入设备文件");
-    if (!client.isConnected()) return showNotice("连接录音笔后才能导入");
-    void runAction("browseDevice", async () => {
-      const remote = await client.queryFileList();
-      setImportCandidates(remote);
-      setFolderDrawerVisible(false);
+  function finishDrawerClose() {
+    if (!phoneImportPending.current || !mountedRef.current) return;
+    phoneImportPending.current = false;
+    void runAction("importPhone", async () => {
+      const imported = await importPhoneAudio();
+      if (!imported || !mountedRef.current) return;
+      persistLocalFile(imported.file);
+      storeDownloadedPaths({
+        ...downloadedPathsRef.current,
+        [imported.file.fileName]: imported.path,
+      });
+      setFiles((previous) => [...previous, imported.file]);
+      const aliases = {
+        ...fileAliases,
+        [imported.file.fileName]: imported.name || "导入音频",
+      };
+      NativeLocalStorage?.setItem(FILE_ALIASES_KEY, JSON.stringify(aliases));
+      setFileAliases(aliases);
+      setFileLocation("all");
+      setFileFilter("all");
+      setSearchText("");
+      leaveSelectionMode();
+      showNotice("音频已导入");
     });
   }
 
-  function importDeviceFile(file: DeviceFile) {
-    const nextDismissed = { ...dismissedFiles };
-    delete nextDismissed[file.fileName];
-    const nextTrash = restoreFiles(trashedFiles, [file.fileName]);
-    storeOrganization(folders, folderAssignments, nextTrash, nextDismissed);
-    setFiles((previous) => {
-      const merged = new Map(previous.map((entry) => [entry.fileName, entry]));
-      merged.set(file.fileName, { ...file, onDevice: true });
-      return Array.from(merged.values());
-    });
-    setImportCandidates(null);
-    if (recordState === 0) enqueueDownloads([file], true);
-    showNotice(
-      recordState === 0 ? "已加入下载队列" : "已加入文件列表，录音结束后可下载",
-    );
+  function openPhoneImport() {
+    if (busy || phoneImportPending.current) return;
+    phoneImportPending.current = true;
+    setFolderDrawerVisible(false);
+    if (Platform.OS === "android") setTimeout(finishDrawerClose, 320);
   }
 
   function saveFolder() {
@@ -1184,7 +1610,7 @@ export default function App(props: any) {
       folders.some(
         (folder) =>
           folder.name === name &&
-          folder.id !== (folderDialog === "new" ? "" : folderDialog?.id),
+          folder.id !== (folderDialog === "new" ? "" : folderDialog?.id)
       )
     ) {
       return showNotice("文件夹名称已存在");
@@ -1193,7 +1619,7 @@ export default function App(props: any) {
       folderDialog === "new"
         ? [...folders, { id: `folder-${Date.now()}`, name }]
         : folders.map((folder) =>
-            folder.id === folderDialog?.id ? { ...folder, name } : folder,
+            folder.id === folderDialog?.id ? { ...folder, name } : folder
           );
     storeOrganization(next, folderAssignments, trashedFiles);
     setFolderDialog(null);
@@ -1216,12 +1642,12 @@ export default function App(props: any) {
             storeOrganization(
               folders.filter((item) => item.id !== folder.id),
               next,
-              trashedFiles,
+              trashedFiles
             );
             if (fileLocation === folder.id) setFileLocation("all");
           },
         },
-      ],
+      ]
     );
   }
 
@@ -1285,13 +1711,34 @@ export default function App(props: any) {
   }
 
   function updateAutoDownload(value: boolean) {
+    if (value && downloadCancellingRef.current) {
+      showNotice("正在停止下载，请稍候再开启");
+      return;
+    }
     autoDownloadRef.current = value;
+    autoDownloadPausedRef.current = !value;
+    setAutoDownloadPaused(!value);
+    if (value) {
+      skippedAutoDownloadsRef.current.clear();
+      queuePausedRef.current = false;
+      setQueuePaused(false);
+    }
     setAutoDownload(value);
     try {
       NativeLocalStorage?.setItem(AUTO_DOWNLOAD_KEY, value ? "1" : "0");
     } catch (_) {}
-    if (value && recordState === 0) {
-      enqueueDownloads(files.filter((file) => deviceFileNames[file.fileName]));
+    if (!value) {
+      cancelDownload(activeDownloadName, true);
+      showNotice("自动下载已关闭，待下载任务已取消");
+    } else if (recordState === 0 && !transferSwitchRef.current && !wifiBusy && !busy) {
+      enqueueDownloads(files.filter((file) =>
+        deviceFileNames[file.fileName] &&
+        !trashedFilesRef.current[file.fileName] &&
+        !dismissedFilesRef.current[file.fileName]
+      ));
+      void processDownloadQueue();
+    } else {
+      showNotice("已开启，设备空闲后自动下载录音");
     }
   }
 
@@ -1350,24 +1797,19 @@ export default function App(props: any) {
   }
 
   function downloadSelectedFiles() {
-    if (recordState !== 0) {
-      showNotice("停止录音后才能下载文件");
-      return;
-    }
     const selected = getSelectedDeviceFiles().filter(
-      (file) => deviceFileNames[file.fileName],
+      (file) => deviceFileNames[file.fileName]
     );
     if (!selected.length) {
       showNotice("请先选择文件");
       return;
     }
-    enqueueDownloads(selected, true);
-    leaveSelectionMode();
+    requestDownloads(selected);
   }
 
   function deleteSelectedFiles() {
-    if (downloading) {
-      showNotice("下载期间不能移动文件");
+    if (downloading || downloadQueueRef.current.some((item) => selectedFiles[item.fileName])) {
+      showNotice("请先将所选文件移出下载队列");
       return;
     }
     const selected = getSelectedDeviceFiles();
@@ -1379,7 +1821,7 @@ export default function App(props: any) {
     else {
       if (
         selected.some(
-          (file) => recordState !== 0 && file.fileName === currentFileName,
+          (file) => recordState !== 0 && file.fileName === currentFileName
         )
       ) {
         return showNotice("当前录音不能移入回收站");
@@ -1387,7 +1829,7 @@ export default function App(props: any) {
       storeOrganization(
         folders,
         folderAssignments,
-        trashFiles(trashedFiles, selected),
+        trashFiles(trashedFiles, selected)
       );
       leaveSelectionMode();
       showNotice(`已将 ${selected.length} 条录音移入回收站`);
@@ -1413,16 +1855,31 @@ export default function App(props: any) {
       downloadFile(file);
       return;
     }
+    playerEndedRef.current = false;
     setPlayingFile(file);
     setPlayerPaused(false);
     setPlayerPosition(0);
     setPlayerDuration(file.duration || 0);
   }
 
+  function togglePlayerPlayback() {
+    if (!playerPaused) {
+      setPlayerPaused(true);
+      return;
+    }
+    if (playerEndedRef.current) {
+      playerRef.current?.seek(0);
+      playerEndedRef.current = false;
+      setPlayerPosition(0);
+    }
+    setPlayerPaused(false);
+  }
+
   function renderFile(file: DeviceFile) {
     const progress = downloadProgress[file.fileName] || 0;
     const path = downloadedPaths[file.fileName];
     const downloading = activeDownloadName === file.fileName;
+    const queued = downloadQueue.some((item) => item.fileName === file.fileName);
     return (
       <View
         key={file.fileName}
@@ -1456,6 +1913,11 @@ export default function App(props: any) {
                 />
               </View>
             ) : null}
+            {queued ? (
+              <Text style={styles.queueHint}>
+                {switchingTransfer ? "正在切换传输方式" : queuePaused ? "等待继续下载" : downloading ? `${progress}% · ${downloadStatusText(file.fileName)}` : "已加入队列，等待下载"}
+              </Text>
+            ) : null}
           </View>
         </TouchableOpacity>
         {selectionMode ? (
@@ -1481,15 +1943,15 @@ export default function App(props: any) {
           <View style={styles.fileActions}>
             <TouchableOpacity
               accessibilityLabel={
-                downloading ? "取消下载" : path ? "播放录音" : "下载录音"
+                queued ? "取消这条下载" : path ? "播放录音" : "加入下载队列"
               }
-              disabled={busy && !downloading}
+              disabled={busy && !queued && !switchingTransfer}
               style={styles.iconButton}
               onPress={() =>
-                downloading ? cancelDownload(file.fileName) : openPlayer(file)
+                queued ? cancelDownload(file.fileName) : openPlayer(file)
               }
             >
-              {downloading ? (
+              {queued ? (
                 <Feather name="x-circle" size={20} color="#B43B3B" />
               ) : (
                 <Feather
@@ -1561,10 +2023,10 @@ export default function App(props: any) {
             {recording
               ? "正在录音"
               : paused
-                ? "已暂停"
-                : connected
-                  ? "准备录音"
-                  : "设备未连接"}
+              ? "已暂停"
+              : connected
+              ? "准备录音"
+              : "设备未连接"}
           </Text>
           <Text style={styles.timer}>{formatClock(recordSeconds)}</Text>
           {!connected ? (
@@ -1579,7 +2041,6 @@ export default function App(props: any) {
           ) : recordState === 0 ? (
             <TouchableOpacity
               accessibilityLabel="开始录音"
-              disabled={busy || downloading}
               style={[
                 styles.recordButton,
                 (busy || downloading) && styles.buttonDisabled,
@@ -1625,7 +2086,7 @@ export default function App(props: any) {
     );
   }
 
-  function renderFilesTab() {
+  function renderFilesHeader() {
     return (
       <>
         <View style={styles.sectionHeader}>
@@ -1644,37 +2105,37 @@ export default function App(props: any) {
                 {selectionMode
                   ? `已选择 ${selectedCount} 项`
                   : fileLocation === "trash"
-                    ? `回收站（${Object.keys(trashedFiles).length}）`
-                    : fileLocation === "all"
-                      ? `全部文件（${
-                          activeFiles(
-                            files,
-                            trashedFiles,
-                            "all",
-                            folderAssignments,
-                            dismissedFiles,
-                          ).length
-                        }）`
-                      : `${
-                          folders.find((folder) => folder.id === fileLocation)
-                            ?.name || "文件夹"
-                        }（${visibleFiles.length}）`}
+                  ? `回收站（${Object.keys(trashedFiles).length}）`
+                  : fileLocation === "all"
+                  ? `全部文件（${
+                      activeFiles(
+                        files,
+                        trashedFiles,
+                        "all",
+                        folderAssignments,
+                        dismissedFiles
+                      ).length
+                    }）`
+                  : `${
+                      folders.find((folder) => folder.id === fileLocation)
+                        ?.name || "文件夹"
+                    }（${visibleFiles.length}）`}
               </Text>
             </View>
             <Text style={styles.pageSubtitle}>
               {selectionMode
                 ? "点击文件可切换选择"
                 : fileLocation === "trash"
-                  ? "永久删除只影响手机，录音笔原件仍保留"
-                  : `手机 ${
-                      Object.keys(downloadedPaths).length
-                    } · 设备 ${deviceFileCount}${
-                      wifiReady ? " · Wi-Fi 快传" : ""
-                    }${
-                      downloadQueueCount
-                        ? ` · ${downloadQueueCount} 个待下载`
-                        : ""
-                    }`}
+                ? "永久删除只影响手机，录音笔原件仍保留"
+                : `手机 ${
+                    Object.keys(downloadedPaths).length
+                  } · 设备 ${deviceFileCount}${
+                    wifiReady ? " · Wi-Fi 快传" : ""
+                  }${
+                    downloadQueueCount
+                      ? ` · 队列 ${downloadQueueCount} 条`
+                      : ""
+                  }`}
             </Text>
           </View>
           <View style={styles.headerActions}>
@@ -1702,7 +2163,6 @@ export default function App(props: any) {
                     accessibilityLabel={
                       wifiReady ? "关闭 Wi-Fi 快传" : "开启 Wi-Fi 快传"
                     }
-                    disabled={wifiBusy || downloading || recordState !== 0}
                     style={styles.iconButton}
                     onPress={toggleWifiTransfer}
                   >
@@ -1750,6 +2210,25 @@ export default function App(props: any) {
             )}
           </View>
         </View>
+        {downloadQueueCount || switchingTransfer ? (
+          <DownloadQueueCard
+            items={downloadQueue}
+            activeName={activeDownloadName}
+            progress={downloadProgress[activeDownloadName || downloadQueue[0]?.fileName] || 0}
+            status={switchingTransfer ? "正在切换" : queuePaused ? "已暂停" : wifiReady ? "Wi-Fi 快传" : "蓝牙下载"}
+            detail={downloadStatusText(activeDownloadName)}
+            error={queueError}
+            switching={switchingTransfer}
+            paused={queuePaused}
+            wifi={wifiReady}
+            title={(name) => fileAliases[name] || formatFileDate(name)}
+            sizeLabel={formatSize}
+            onWifi={toggleWifiTransfer}
+            onResume={resumeDownloadQueue}
+            onCancel={cancelDownload}
+            onCancelAll={() => cancelDownload(activeDownloadName, true)}
+          />
+        ) : null}
         {!selectionMode ? (
           <>
             <View style={styles.searchBox}>
@@ -1815,91 +2294,93 @@ export default function App(props: any) {
             </View>
           </>
         ) : null}
-        {visibleFiles.length ? (
-          visibleFiles.map((file) =>
-            fileLocation === "trash" ? (
-              <View key={file.fileName} style={styles.fileCard}>
-                <TouchableOpacity
-                  style={styles.fileMain}
-                  onPress={() =>
-                    selectionMode
-                      ? toggleFileSelection(file.fileName)
-                      : restoreFromTrash([file.fileName])
-                  }
-                >
-                  <View style={styles.fileIcon}>
-                    <Feather name="file-text" size={20} color="#89909A" />
-                  </View>
-                  <View style={styles.fileText}>
-                    <Text numberOfLines={1} style={styles.fileTitle}>
-                      {fileAliases[file.fileName] ||
-                        formatFileDate(file.fileName)}
-                    </Text>
-                    <Text style={styles.fileMeta}>
-                      {formatClock(file.duration)} · {formatSize(file.size)}
-                    </Text>
-                  </View>
-                </TouchableOpacity>
-                {selectionMode ? (
-                  <TouchableOpacity
-                    style={styles.selectionHitArea}
-                    onPress={() => toggleFileSelection(file.fileName)}
-                  >
-                    <Feather
-                      name={
-                        selectedFiles[file.fileName] ? "check-circle" : "circle"
-                      }
-                      size={23}
-                      color="#3478F6"
-                    />
-                  </TouchableOpacity>
-                ) : (
-                  <View style={styles.fileActions}>
-                    <TouchableOpacity
-                      accessibilityLabel="恢复录音"
-                      style={styles.iconButton}
-                      onPress={() => restoreFromTrash([file.fileName])}
-                    >
-                      <Feather name="rotate-ccw" size={19} color="#3478F6" />
-                    </TouchableOpacity>
-                    <TouchableOpacity
-                      accessibilityLabel="永久删除"
-                      style={styles.iconButton}
-                      onPress={() => permanentlyDelete([file])}
-                    >
-                      <Feather name="trash-2" size={19} color="#963F46" />
-                    </TouchableOpacity>
-                  </View>
-                )}
-              </View>
-            ) : (
-              renderFile(file)
-            ),
-          )
-        ) : (
-          <Text style={styles.emptyText}>
-            {fileLocation === "trash" ? "回收站是空的" : "没有符合条件的录音"}
-          </Text>
-        )}
       </>
+    );
+  }
+
+  function renderFileListItem({ item: file }: { item: DeviceFile }) {
+    return fileLocation === "trash" ? (
+      <View key={file.fileName} style={styles.fileCard}>
+        <TouchableOpacity
+          style={styles.fileMain}
+          onPress={() =>
+            selectionMode
+              ? toggleFileSelection(file.fileName)
+              : restoreFromTrash([file.fileName])
+          }
+        >
+          <View style={styles.fileIcon}>
+            <Feather name="file-text" size={20} color="#89909A" />
+          </View>
+          <View style={styles.fileText}>
+            <Text numberOfLines={1} style={styles.fileTitle}>
+              {fileAliases[file.fileName] || formatFileDate(file.fileName)}
+            </Text>
+            <Text style={styles.fileMeta}>
+              {formatClock(file.duration)} · {formatSize(file.size)}
+            </Text>
+          </View>
+        </TouchableOpacity>
+        {selectionMode ? (
+          <TouchableOpacity
+            style={styles.selectionHitArea}
+            onPress={() => toggleFileSelection(file.fileName)}
+          >
+            <Feather
+              name={selectedFiles[file.fileName] ? "check-circle" : "circle"}
+              size={23}
+              color="#3478F6"
+            />
+          </TouchableOpacity>
+        ) : (
+          <View style={styles.fileActions}>
+            <TouchableOpacity
+              accessibilityLabel="恢复录音"
+              style={styles.iconButton}
+              onPress={() => restoreFromTrash([file.fileName])}
+            >
+              <Feather name="rotate-ccw" size={19} color="#3478F6" />
+            </TouchableOpacity>
+            <TouchableOpacity
+              accessibilityLabel="永久删除"
+              style={styles.iconButton}
+              onPress={() => permanentlyDelete([file])}
+            >
+              <Feather name="trash-2" size={19} color="#963F46" />
+            </TouchableOpacity>
+          </View>
+        )}
+      </View>
+    ) : (
+      renderFile(file)
     );
   }
 
   function renderSettingRow(
     title: string,
     value: string,
-    onPress?: () => void,
+    onPress?: () => void
   ) {
     const settingDisabled =
-      Boolean(onPress) && (busy || downloading || recordState !== 0);
+      Boolean(onPress) && onPress !== toggleWifiTransfer && (busy || downloading || recordState !== 0);
     return (
       <TouchableOpacity
-        disabled={!onPress || settingDisabled}
+        disabled={!onPress}
         style={[
           styles.settingRow,
           settingDisabled && styles.settingRowDisabled,
         ]}
-        onPress={onPress}
+        onPress={() => {
+          if (settingDisabled) {
+            showNotice(downloading
+              ? "正在下载录音，请完成或取消下载后再操作"
+              : recordState !== 0
+              ? "请先结束录音再修改设置"
+              : "正在处理上一项操作，请稍候");
+            return;
+          }
+          onPress?.();
+        }}
       >
         <Text style={styles.settingTitle}>{title}</Text>
         <Text style={styles.settingValue}>{value}</Text>
@@ -1915,7 +2396,7 @@ export default function App(props: any) {
       <>
         <View style={styles.deviceOverview}>
           <Image
-            source={require("../../WorkSpace/NewCozylifeCN/src/assets/ai-m8.png")}
+            source={{ uri: DEVICE_IMAGE_URI }}
             style={styles.devicePhoto}
             resizeMode="contain"
           />
@@ -1955,10 +2436,60 @@ export default function App(props: any) {
           </View>
         </View>
 
+        <TouchableOpacity
+          accessibilityLabel="订阅"
+          disabled={Boolean(action)}
+          style={[styles.subscriptionCard, Boolean(action) && { opacity: 0.6 }]}
+          onPress={() => {
+            if (
+              client.isConnected() &&
+              !currentManufacture &&
+              (downloading || recordState !== 0 || wifiBusy)
+            ) {
+              showNotice("请在录音或文件传输结束后再订阅");
+              return;
+            }
+            void runAction("subscription", async () => {
+              let identity = client.isConnected() ? currentManufacture : null;
+              if (client.isConnected() && !identity) {
+                identity = await client.queryManufacture();
+                if (mountedRef.current) rememberManufacture(identity);
+              }
+              if (!mountedRef.current) return;
+              setSubscriptionParams({
+                token: launch.token,
+                domain: launch.domain,
+                lang: launch.lang,
+                group_id: 1,
+                appActionArr: parseQuery(props?.query)?.appActionArr || props?.appActionArr || [],
+                device_id: launch.deviceId,
+                device_name: deviceTitle,
+                pid: launch.pid,
+                tp_device_id: client.isConnected()
+                  ? identity?.manufacture || ""
+                  : "",
+              });
+            });
+          }}
+        >
+          <View style={styles.subscriptionIcon}>
+            <Feather name="credit-card" size={19} color="#52605A" />
+          </View>
+          <View style={styles.settingTextBlock}>
+            <Text style={styles.subscriptionTitle}>订阅服务</Text>
+            <Text style={styles.subscriptionHint}>套餐与权益</Text>
+          </View>
+          {action === "subscription" ? (
+            <ActivityIndicator size="small" color="#3478F6" />
+          ) : (
+            <Feather name="chevron-right" size={19} color="#9AA39F" />
+          )}
+        </TouchableOpacity>
+
         <Text style={styles.settingsGroupTitle}>通用</Text>
         <View style={styles.settingGroup}>
           {renderSettingRow("名称", deviceTitle, () =>
-            editPanel(launch.deviceId),
+            editPanel(launch.deviceId)
           )}
           {renderSettingRow("序列号", deviceSn || "--")}
           {renderSettingRow("固件版本", info.firmware)}
@@ -1969,12 +2500,12 @@ export default function App(props: any) {
           {renderSettingRow(
             "降噪等级",
             getOptionLabel(ANC_LEVELS, info.ancLevel),
-            () => setAncSheetVisible(true),
+            () => setAncSheetVisible(true)
           )}
           {renderSettingRow(
             "分段录音时长",
             getOptionLabel(SPLIT_OPTIONS, info.split),
-            () => setSplitSheetVisible(true),
+            () => setSplitSheetVisible(true)
           )}
         </View>
 
@@ -1985,18 +2516,31 @@ export default function App(props: any) {
             wifiReady
               ? "已连接"
               : wifiBusy
-                ? "连接中"
-                : wifiTransfer.state === "error"
-                  ? "连接失败"
-                  : "未连接",
-            toggleWifiTransfer,
+              ? "连接中"
+              : wifiTransfer.state === "error"
+              ? "连接失败"
+              : "未连接",
+            toggleWifiTransfer
           )}
           <View style={styles.settingRow}>
             <View style={styles.settingTextBlock}>
               <Text style={styles.settingTitle}>自动下载新录音</Text>
               <Text style={styles.settingHint}>
-                设备连接后保存尚未下载的录音
+                {autoDownload && autoDownloadPaused
+                  ? "自动下载已暂停，可在文件页管理下载队列"
+                  : "设备空闲时依次下载未保存的录音，不打断录音"}
               </Text>
+              {autoDownload && autoDownloadPaused ? (
+                <TouchableOpacity onPress={() => {
+                  if (recordState !== 0 || busy || wifiBusy || transferSwitchRef.current || downloadCancellingRef.current) {
+                    showNotice("请在录音或当前操作结束后继续自动下载");
+                    return;
+                  }
+                  updateAutoDownload(true);
+                }}>
+                  <Text style={styles.queueActionText}>继续自动下载</Text>
+                </TouchableOpacity>
+              ) : null}
             </View>
             <Switch
               value={autoDownload}
@@ -2024,6 +2568,70 @@ export default function App(props: any) {
     );
   }
 
+  useEffect(() => {
+    if (subscriptionParams || aiWorkspace || tab === "question") return;
+    const listener = BackHandler.addEventListener("hardwareBackPress", () => {
+      if (!downloadQueueRef.current.length && !downloadRunningRef.current && !transferSwitchRef.current) return false;
+      requestPanelClose();
+      return true;
+    });
+    return () => listener.remove();
+  }, [tab, subscriptionParams, aiWorkspace]);
+
+  if (subscriptionParams) {
+    return (
+      <SafeAreaView style={styles.safeArea}>
+        <SubscriptionScreen
+          embedded
+          params={subscriptionParams}
+          bridge={subscriptionBridge}
+          onClose={() => setSubscriptionParams(null)}
+        />
+      </SafeAreaView>
+    );
+  }
+
+  if (tab === "question") {
+    return (
+      <SafeAreaView style={styles.safeArea}>
+        <SummaryQuestion
+          domain={launch.domain}
+          token={launch.token}
+          onClose={() => setTab("files")}
+        />
+      </SafeAreaView>
+    );
+  }
+
+  if (aiWorkspace) {
+    return (
+      <SafeAreaView style={styles.safeArea}>
+        <AiWorkspace
+          visible
+          getCreditIdentity={async () => {
+            let identity = currentManufacture;
+            if (!identity) {
+              if (!client.isConnected()) throw new Error("请先连接录音笔获取设备标识，再开始整理");
+              identity = await client.queryManufacture();
+              if (mountedRef.current) rememberManufacture(identity);
+            }
+            return { pid: launch.pid, manufacture: identity.manufacture };
+          }}
+          initialTab={aiWorkspace.tab}
+          file={aiWorkspace.file}
+          localPath={downloadedPaths[aiWorkspace.file.fileName]}
+          deviceId={launch.deviceId}
+          domain={launch.domain}
+          token={launch.token}
+          lang={launch.lang}
+          onClose={() => setAiWorkspace(null)}
+          onNeedDownload={(file) => requestDownloads([file])}
+        />
+        {transferConfirm ? <TransferConfirm request={transferConfirm} progress={transferStep} onClose={() => setTransferConfirm(null)} /> : null}
+      </SafeAreaView>
+    );
+  }
+
   return (
     <SafeAreaView style={styles.safeArea}>
       <StatusBar barStyle="dark-content" backgroundColor="#F5F7F5" />
@@ -2032,18 +2640,20 @@ export default function App(props: any) {
           <TouchableOpacity
             accessibilityLabel="返回"
             style={styles.iconButton}
-            onPress={() =>
-              tab === "settings" ? setTab("files") : closePanel(launch.deviceId)
-            }
+            onPress={requestPanelClose}
           >
             <Feather name="chevron-left" size={25} color="#17201C" />
           </TouchableOpacity>
         </View>
         <View style={styles.headerTitleBlock}>
           <Text numberOfLines={1} style={styles.headerTitle}>
-            {tab === "settings" ? "设备详情" : deviceTitle}
+            {tab === "settings"
+              ? "我的"
+              : tab === "interpretation"
+              ? "同声传译"
+              : deviceTitle}
           </Text>
-          {tab !== "settings" ? (
+          {tab !== "settings" && tab !== "interpretation" ? (
             <View style={styles.connectionLine}>
               <View
                 style={[
@@ -2055,14 +2665,14 @@ export default function App(props: any) {
                 {wifiReady
                   ? "Wi-Fi 快传已连接"
                   : connected
-                    ? "已连接"
-                    : "未连接"}
+                  ? "已连接"
+                  : "未连接"}
               </Text>
             </View>
           ) : null}
         </View>
         <View style={styles.panelHeaderActions}>
-          {tab !== "settings" ? (
+          {tab !== "settings" && tab !== "interpretation" ? (
             <TouchableOpacity
               accessibilityLabel="设备设置"
               style={styles.iconButton}
@@ -2071,7 +2681,7 @@ export default function App(props: any) {
               <Feather name="settings" size={19} color="#34423C" />
             </TouchableOpacity>
           ) : null}
-          {tab !== "settings" ? (
+          {tab !== "settings" && tab !== "interpretation" ? (
             <TouchableOpacity
               accessibilityLabel="刷新设备"
               style={styles.iconButton}
@@ -2087,26 +2697,47 @@ export default function App(props: any) {
         </View>
       </View>
 
-      {notice ? (
-        <View style={styles.noticeBar}>
-          <Feather name="info" size={16} color="#FFFFFF" />
-          <Text style={styles.noticeText}>{notice}</Text>
-        </View>
-      ) : null}
-
-      <ScrollView
-        contentContainerStyle={[
-          styles.content,
-          tab === "record" && styles.recordContent,
-        ]}
-        showsVerticalScrollIndicator={false}
-      >
-        {tab === "record"
-          ? renderRecordTab()
-          : tab === "files"
-            ? renderFilesTab()
-            : renderSettingsTab()}
-      </ScrollView>
+      {tab === "files" ? (
+        <FlatList
+          style={styles.filesList}
+          contentContainerStyle={styles.content}
+          data={visibleFiles}
+          keyExtractor={(file) => file.fileName}
+          renderItem={renderFileListItem}
+          ListHeaderComponent={renderFilesHeader()}
+          ListEmptyComponent={
+            <Text style={styles.emptyText}>
+              {fileLocation === "trash" ? "回收站是空的" : "没有符合条件的录音"}
+            </Text>
+          }
+          initialNumToRender={6}
+          maxToRenderPerBatch={6}
+          windowSize={5}
+          updateCellsBatchingPeriod={32}
+          removeClippedSubviews={false}
+          keyboardShouldPersistTaps="handled"
+          showsVerticalScrollIndicator={false}
+        />
+      ) : (
+        <ScrollView
+          contentContainerStyle={[
+            styles.content,
+            tab === "record" && styles.recordContent,
+          ]}
+          showsVerticalScrollIndicator={false}
+        >
+          {tab === "record" ? (
+            renderRecordTab()
+          ) : tab === "interpretation" ? (
+            <LiveInterpretation
+              token={launch.interpretationToken}
+              wsUrl={launch.interpretationWsUrl}
+            />
+          ) : (
+            renderSettingsTab()
+          )}
+        </ScrollView>
+      )}
 
       {tab === "files" && selectionMode ? (
         <View style={styles.selectionBottomBar}>
@@ -2128,14 +2759,14 @@ export default function App(props: any) {
             disabled={
               fileLocation === "trash"
                 ? !selectedCount
-                : !selectedDownloadCount || downloading
+                : !selectedDownloadCount
             }
             style={styles.selectionBottomAction}
             onPress={
               fileLocation === "trash"
                 ? () => {
                     restoreFromTrash(
-                      getSelectedDeviceFiles().map((file) => file.fileName),
+                      getSelectedDeviceFiles().map((file) => file.fileName)
                     );
                     leaveSelectionMode();
                   }
@@ -2148,7 +2779,7 @@ export default function App(props: any) {
               color={
                 (fileLocation === "trash"
                   ? selectedCount
-                  : selectedDownloadCount) && !downloading
+                  : selectedDownloadCount)
                   ? "#2467E8"
                   : "#B3BBB7"
               }
@@ -2156,7 +2787,7 @@ export default function App(props: any) {
             <Text
               style={[
                 styles.selectionBottomLabel,
-                (!selectedDownloadCount || downloading) &&
+                !selectedDownloadCount &&
                   styles.selectionBottomLabelDisabled,
               ]}
             >
@@ -2202,8 +2833,18 @@ export default function App(props: any) {
         <View style={styles.tabBar}>
           {[
             { key: "files" as TabKey, label: "文件", icon: "folder" },
+            {
+              key: "interpretation" as TabKey,
+              label: "同传",
+              icon: "message-circle",
+            },
             { key: "record" as TabKey, label: "录音", icon: "mic" },
-            { key: "settings" as TabKey, label: "设置", icon: "sliders" },
+            {
+              key: "question" as TabKey,
+              label: "问答",
+              icon: "message-square",
+            },
+            { key: "settings" as TabKey, label: "我的", icon: "user" },
           ].map((item) => {
             const active = tab === item.key;
             const recorder = item.key === "record";
@@ -2242,6 +2883,8 @@ export default function App(props: any) {
           })}
         </View>
       )}
+
+      <FloatingNotice message={notice} onDismiss={dismissNotice} bottom={88} />
 
       <OptionSheet
         title="降噪等级"
@@ -2283,7 +2926,7 @@ export default function App(props: any) {
                 <Text style={styles.playerFileName}>
                   {detailFile
                     ? `${formatClock(detailFile.duration)} · ${formatSize(
-                        detailFile.size,
+                        detailFile.size
                       )} · ${detailFile.fileType === 0 ? "通话" : "笔记"}`
                     : ""}
                 </Text>
@@ -2386,6 +3029,7 @@ export default function App(props: any) {
         animationType="fade"
         visible={folderDrawerVisible}
         onRequestClose={() => setFolderDrawerVisible(false)}
+        onDismiss={finishDrawerClose}
       >
         <View style={styles.drawerBackdrop}>
           <View style={styles.folderDrawer}>
@@ -2407,7 +3051,7 @@ export default function App(props: any) {
                     trashedFiles,
                     "all",
                     folderAssignments,
-                    dismissedFiles,
+                    dismissedFiles
                   ).length
                 }
               </Text>
@@ -2449,7 +3093,7 @@ export default function App(props: any) {
                           trashedFiles,
                           folder.id,
                           folderAssignments,
-                          dismissedFiles,
+                          dismissedFiles
                         ).length
                       }
                     </Text>
@@ -2491,11 +3135,12 @@ export default function App(props: any) {
             </TouchableOpacity>
             <TouchableOpacity
               style={styles.drawerRow}
-              onPress={browseDeviceFiles}
+              onPress={openPhoneImport}
+              disabled={busy}
             >
               <Feather name="download-cloud" size={19} color="#3478F6" />
               <Text style={[styles.drawerRowText, styles.blueText]}>
-                从设备导入
+                从手机导入
               </Text>
             </TouchableOpacity>
           </View>
@@ -2505,6 +3150,7 @@ export default function App(props: any) {
             onPress={() => setFolderDrawerVisible(false)}
           />
         </View>
+        <FloatingNotice message={notice} onDismiss={dismissNotice} />
       </Modal>
 
       <Modal
@@ -2579,65 +3225,6 @@ export default function App(props: any) {
 
       <Modal
         transparent
-        animationType="slide"
-        visible={Boolean(importCandidates)}
-        onRequestClose={() => setImportCandidates(null)}
-      >
-        <View style={styles.centeredBackdrop}>
-          <View style={styles.importSheet}>
-            <View style={styles.sheetHeader}>
-              <Text style={styles.sheetTitle}>从设备导入</Text>
-              <TouchableOpacity
-                accessibilityLabel="关闭"
-                style={styles.iconButton}
-                onPress={() => setImportCandidates(null)}
-              >
-                <Feather name="x" size={21} color="#28343D" />
-              </TouchableOpacity>
-            </View>
-            <ScrollView>
-              {importCandidates?.length ? (
-                importCandidates.map((file) => (
-                  <TouchableOpacity
-                    key={file.fileName}
-                    style={styles.optionRow}
-                    onPress={() => importDeviceFile(file)}
-                  >
-                    <Feather name="file-text" size={18} color="#3478F6" />
-                    <Text
-                      numberOfLines={1}
-                      style={[styles.optionText, { marginLeft: 12 }]}
-                    >
-                      {formatFileDate(file.fileName)}
-                    </Text>
-                    <Feather name="download" size={18} color="#3478F6" />
-                  </TouchableOpacity>
-                ))
-              ) : (
-                <Text style={styles.emptyText}>设备中没有录音</Text>
-              )}
-            </ScrollView>
-          </View>
-        </View>
-      </Modal>
-
-      <AiWorkspace
-        visible={Boolean(aiWorkspace)}
-        initialTab={aiWorkspace?.tab || "transcript"}
-        file={aiWorkspace?.file || null}
-        localPath={
-          aiWorkspace ? downloadedPaths[aiWorkspace.file.fileName] : undefined
-        }
-        deviceId={launch.deviceId}
-        domain={launch.domain}
-        token={launch.token}
-        lang={launch.lang}
-        onClose={() => setAiWorkspace(null)}
-        onNeedDownload={(file) => enqueueDownloads([file], true)}
-      />
-
-      <Modal
-        transparent
         animationType="fade"
         visible={Boolean(renameFile)}
         onRequestClose={() => setRenameFile(null)}
@@ -2680,11 +3267,13 @@ export default function App(props: any) {
         visible={Boolean(playingFile)}
         onRequestClose={() => setPlayingFile(null)}
       >
-        <TouchableOpacity
-          activeOpacity={1}
-          style={styles.modalBackdrop}
-          onPress={() => setPlayingFile(null)}
-        >
+        <View style={styles.modalBackdrop}>
+          <TouchableOpacity
+            accessibilityLabel="关闭播放器"
+            activeOpacity={1}
+            style={StyleSheet.absoluteFill}
+            onPress={() => setPlayingFile(null)}
+          />
           <View style={styles.playerSheet}>
             <View style={styles.sheetHeader}>
               <View style={styles.playerTitleBlock}>
@@ -2716,19 +3305,26 @@ export default function App(props: any) {
                   setPlayerDuration(
                     resolvePlaybackDuration(
                       playingFile,
-                      Number(event.duration || 0),
-                    ),
+                      Number(event.duration || 0)
+                    )
                   )
                 }
-                onProgress={(event: any) =>
+                onProgress={(event: any) => {
+                  // Unknown duration is a large negative sentinel, not position 0.
+                  if (
+                    !Number.isFinite(event.currentTime) ||
+                    event.currentTime < 0
+                  )
+                    return;
                   setPlayerPosition(
                     normalizePlaybackPosition(
                       Number(event.currentTime || 0),
-                      playerDuration,
-                    ),
-                  )
-                }
+                      playerDuration
+                    )
+                  );
+                }}
                 onEnd={() => {
+                  playerEndedRef.current = true;
                   setPlayerPaused(true);
                   setPlayerPosition(0);
                 }}
@@ -2736,13 +3332,14 @@ export default function App(props: any) {
               />
             ) : null}
             <Slider
+              accessibilityLabel="播放进度"
+              disabled
               minimumValue={0}
               maximumValue={playerMax}
               value={playerDisplayPosition}
               minimumTrackTintColor="#3478F6"
               maximumTrackTintColor="#D8DDDA"
-              thumbTintColor="#3478F6"
-              onSlidingComplete={(value) => playerRef.current?.seek(value)}
+              thumbTintColor="#AEB6B2"
             />
             <View style={styles.playerTimeRow}>
               <Text style={styles.playerTime}>
@@ -2755,7 +3352,7 @@ export default function App(props: any) {
             <TouchableOpacity
               accessibilityLabel={playerPaused ? "播放" : "暂停"}
               style={styles.playerButton}
-              onPress={() => setPlayerPaused((value) => !value)}
+              onPress={togglePlayerPlayback}
             >
               <Feather
                 name={playerPaused ? "play" : "pause"}
@@ -2764,14 +3361,37 @@ export default function App(props: any) {
               />
             </TouchableOpacity>
           </View>
-        </TouchableOpacity>
+        </View>
       </Modal>
+      {transferConfirm ? <TransferConfirm request={transferConfirm} progress={transferStep} onClose={() => setTransferConfirm(null)} /> : null}
     </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
+  queueHint: { color: "#738078", fontSize: 11, marginTop: 4, lineHeight: 17 },
+  queueActionText: { color: "#3478F6", fontSize: 12 },
   safeArea: { flex: 1, backgroundColor: "#F5F6FA" },
+  subscriptionCard: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingHorizontal: 15,
+    paddingVertical: 14,
+    borderRadius: 8,
+    backgroundColor: "#FFFFFF",
+    marginBottom: 16,
+  },
+  subscriptionIcon: {
+    width: 32,
+    height: 32,
+    borderRadius: 8,
+    backgroundColor: "#F1F3F6",
+    alignItems: "center",
+    justifyContent: "center",
+    marginRight: 12,
+  },
+  subscriptionTitle: { color: "#26322D", fontSize: 14, fontWeight: "500" },
+  subscriptionHint: { color: "#89938E", fontSize: 12, marginTop: 4 },
   header: {
     height: 58,
     paddingHorizontal: 10,
@@ -2811,21 +3431,8 @@ const styles = StyleSheet.create({
   },
   statusDotOffline: { backgroundColor: "#A7AEAA" },
   connectionText: { color: "#6E7974", fontSize: 11, letterSpacing: 0 },
-  noticeBar: {
-    minHeight: 40,
-    paddingHorizontal: 18,
-    backgroundColor: "#35463E",
-    flexDirection: "row",
-    alignItems: "center",
-  },
-  noticeText: {
-    flex: 1,
-    marginLeft: 9,
-    color: "#FFFFFF",
-    fontSize: 13,
-    letterSpacing: 0,
-  },
   content: { paddingHorizontal: 16, paddingTop: 14, paddingBottom: 36 },
+  filesList: { flex: 1 },
   recordContent: { paddingHorizontal: 0, paddingTop: 0, paddingBottom: 0 },
   recordPage: { flexGrow: 1 },
   recordStage: {

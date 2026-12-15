@@ -206,8 +206,10 @@ function fixture(options = {}) {
         response(
           options.invalidDownloadStart ? "ACCA080100" : "ACCA08050000000003"
         );
-        response("010203", protocol.UUIDS.offline);
-        response("ACCA080102");
+        if (!options.holdDownloadData) {
+          response("010203", protocol.UUIDS.offline);
+          response("ACCA080102");
+        }
       } else response(`ACCA${command.toString(16).padStart(2, "0")}0100`);
     }
     if (options.pendingNotifyPromise && type === 1003)
@@ -572,6 +574,31 @@ test("closing and reopening the client invalidates the old preparation", async (
 });
 
 for (const platform of ["ios", "android"]) {
+  test(`${platform}: cancelling a queued download prevents it starting and permits retry`, async () => {
+    const f = fixture({ platform });
+    await f.clock.settle(f.client.prepare());
+    const file = { fileName: "20260922123456", size: 3 };
+    const pending = f.client.downloadFile(file, () => {});
+    const rejected = assert.rejects(pending, /下载已取消/);
+    await f.client.cancelDownload();
+    await f.clock.settle(rejected);
+    assert.equal(f.writes.filter((item) => item.command === 8).length, 0);
+    const result = await f.clock.settle(f.client.downloadFile(file, () => {}));
+    assert.equal(result.size, 3);
+    f.client.stop();
+  });
+  test(`${platform}: cancelling an active download releases the device operation queue`, async () => {
+    const f = fixture({ platform, holdDownloadData: true });
+    await f.clock.settle(f.client.prepare());
+    const pending = f.client.downloadFile({ fileName: "20260922123456", size: 3 }, () => {});
+    const rejected = assert.rejects(pending, /下载已取消/);
+    await f.clock.advance(2000);
+    assert.equal(f.writes.filter((item) => item.command === 8).length, 1);
+    await f.clock.settle(f.client.cancelDownload());
+    await rejected;
+    await f.clock.settle(f.client.queryDeviceInfo());
+    f.client.stop();
+  });
   test(`${platform}: download start keeps the original five-byte payload`, async () => {
     const f = fixture({ platform });
     await f.clock.settle(f.client.prepare());

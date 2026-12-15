@@ -1,9 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
-  Modal,
+  BackHandler,
   Platform,
-  SafeAreaView,
   ScrollView,
   StatusBar,
   StyleSheet,
@@ -17,6 +16,10 @@ import NativeLocalStorage from "../../specs/NativeLocalStorage";
 import { createAudioAiApi } from "../services/audioAiApi";
 import { addMindmapTitle } from "../utils/mindmap";
 import { extractTranscriptSegments } from "../utils/transcript";
+import FloatingNotice from "./FloatingNotice";
+import { audioAiError } from "../utils/audioAiError";
+import { audioFileSource } from "../utils/audioFileSource";
+import { checkAudioAccess } from "../utils/audioCredits";
 
 type AiTab = "transcript" | "summary" | "mindmap";
 type DeviceFile = {
@@ -236,6 +239,7 @@ export default function AiWorkspace({
   lang,
   onClose,
   onNeedDownload,
+  getCreditIdentity,
 }: {
   visible: boolean;
   initialTab: AiTab;
@@ -247,6 +251,7 @@ export default function AiWorkspace({
   lang: string;
   onClose: () => void;
   onNeedDownload: (file: DeviceFile) => void;
+  getCreditIdentity: () => Promise<{ pid: string; manufacture: string }>;
 }) {
   const api = useMemo(
     () => createAudioAiApi({ domain, token, lang }),
@@ -254,6 +259,7 @@ export default function AiWorkspace({
   );
   const pollTimer = useRef<any>(null);
   const submittingRef = useRef(false);
+  const creditCheckRef = useRef(false);
   const [tab, setTab] = useState<AiTab>(initialTab);
   const [categories, setCategories] = useState<Category[]>([]);
   const [languages, setLanguages] = useState<Language[]>([]);
@@ -265,9 +271,39 @@ export default function AiWorkspace({
     "loading" | "setup" | "uploading" | "result"
   >("loading");
   const [setupMode, setSetupMode] = useState<"create" | "summary">("create");
+  const [setupSubmitting, setSetupSubmitting] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
   const [error, setError] = useState("");
   const taskKey = file ? `${deviceId}:${file.fileName}` : "";
+  const progressRuns = useRef(new Map<string, { startedAt: number; value: number }>());
+  const [estimatedProgress, setEstimatedProgress] = useState(1);
+  const progressKey = `${taskKey}:${taskId}:${detail?.task_version || 1}`;
+  const taskProcessing = ["pending", "processing"].includes(detail?.status);
+
+  useEffect(() => {
+    if (!visible || !taskId || !taskProcessing) return;
+    let run = progressRuns.current.get(progressKey);
+    if (!run) {
+      run = { startedAt: Date.now(), value: 1 };
+      progressRuns.current.set(progressKey, run);
+    }
+    const currentRun = run;
+    const update = () => {
+      const seconds = Math.max(0, (Date.now() - currentRun.startedAt) / 1000);
+      const reported = Number(detail?.progress);
+      // Estimated feedback only: task status, never this value, determines completion.
+      const estimate = Math.floor(100 * (1 - Math.exp(-seconds / 65)));
+      currentRun.value = Math.min(99, Math.max(
+        currentRun.value,
+        estimate,
+        Number.isFinite(reported) ? reported : 0
+      ));
+      setEstimatedProgress(currentRun.value);
+    };
+    update();
+    const timer = setInterval(update, 2000);
+    return () => clearInterval(timer);
+  }, [visible, taskId, progressKey, taskProcessing, detail?.progress]);
 
   function persistTask(info: any) {
     if (!taskKey || !info?.task_id) return;
@@ -277,6 +313,16 @@ export default function AiWorkspace({
       status: info.status || "pending",
       templateId: info.template_id || templateId,
     });
+  }
+
+  function failedTaskFromError(nextError: any, fallbackTaskId = taskId) {
+    const info = nextError?.payload?.info;
+    if (!info || info.status !== "failed") return null;
+    return {
+      ...info,
+      task_id: info.task_id || fallbackTaskId,
+      task_version: Number(info.task_version || 1),
+    };
   }
 
   async function refreshTask(id = taskId, silent = false) {
@@ -289,7 +335,14 @@ export default function AiWorkspace({
       setPhase("result");
       setError("");
     } catch (nextError: any) {
-      setError(nextError?.message || "内容刷新失败");
+      const failedInfo = failedTaskFromError(nextError, id);
+      if (failedInfo) {
+        setDetail(failedInfo);
+        persistTask(failedInfo);
+        setError("");
+      } else {
+        setError(audioAiError(nextError, "暂时无法刷新整理结果，请稍后再试"));
+      }
       setPhase("result");
     }
   }
@@ -298,6 +351,7 @@ export default function AiWorkspace({
     if (!visible || !file) return;
     setTab(initialTab);
     setError("");
+    setSetupSubmitting(false);
     setPhase("loading");
     setSetupMode("create");
     const cached = readTasks()[`${deviceId}:${file.fileName}`];
@@ -335,7 +389,7 @@ export default function AiWorkspace({
         } else setPhase("setup");
       })
       .catch((nextError) => {
-        setError(nextError?.message || "AI 整理服务暂时不可用");
+        setError(audioAiError(nextError, "暂时无法打开整理服务，请稍后再试"));
         setPhase(cachedTaskId ? "result" : "setup");
       });
     return () => {
@@ -354,7 +408,31 @@ export default function AiWorkspace({
     return () => clearInterval(pollTimer.current);
   }, [visible, taskId, detail?.status]);
 
-  async function createTask() {
+  useEffect(() => {
+    if (!visible || Platform.OS !== "android") return;
+    const subscription = BackHandler.addEventListener(
+      "hardwareBackPress",
+      () => {
+        onClose();
+        return true;
+      }
+    );
+    return () => subscription.remove();
+  }, [visible, onClose]);
+
+  async function checkCredits(operation: "create" | "transcript" | "summary") {
+    try {
+      return await checkAudioAccess({ api, getIdentity: getCreditIdentity, operation });
+    } catch (reason: any) {
+      const message = String(reason?.message || "");
+      setError(/额度|设备标识|订阅状态/.test(message) ? message :
+        String(reason?.code) === "2001" ? "暂未查询到这台设备的权益，请稍后重试或联系售后" :
+        audioAiError(reason, "暂时无法查询可用额度，请稍后重试"));
+      return false;
+    }
+  }
+
+  async function createTask(identity: { pid: string; manufacture: string }) {
     if (!file || submittingRef.current) return;
     if (!localPath) {
       onNeedDownload(file);
@@ -371,7 +449,9 @@ export default function AiWorkspace({
         fileName: file.fileName,
         templateId,
         sourceLang,
-        fileSource: file.fileType === 0 ? "call" : "note",
+        fileSource: audioFileSource(file),
+        pid: identity.pid,
+        tpDeviceId: identity.manufacture,
         fileCreateTimestamp: parseTimestamp(file.fileName),
         onProgress: setUploadProgress,
       });
@@ -383,22 +463,36 @@ export default function AiWorkspace({
       persistTask(response.info);
       setPhase("result");
     } catch (nextError: any) {
-      setError(nextError?.message || "录音上传失败");
-      setPhase("setup");
+      const failedInfo = failedTaskFromError(nextError, taskId);
+      if (failedInfo?.task_id) {
+        setTaskId(String(failedInfo.task_id));
+        setDetail(failedInfo);
+        persistTask(failedInfo);
+        setError("");
+        setPhase("result");
+      } else {
+        setError(audioAiError(nextError, "录音未能上传成功，请稍后重试"));
+        setPhase("setup");
+      }
     } finally {
       submittingRef.current = false;
     }
   }
 
   async function submitSetup() {
-    if (setupMode === "create") {
-      await createTask();
-      return;
-    }
-    if (!taskId || !detail?.task_version) return;
-    setPhase("loading");
-    setError("");
+    if (setupSubmitting || creditCheckRef.current) return;
+    creditCheckRef.current = true;
+    setSetupSubmitting(true);
+    const feedbackStartedAt = Date.now();
     try {
+      const identity = await checkCredits(setupMode === "create" ? "create" : "summary");
+      if (!identity) return;
+      if (setupMode === "create") {
+        await createTask(identity);
+        return;
+      }
+      if (!taskId || !detail?.task_version) return;
+      setError("");
       const response = await api.resummarize({
         taskId,
         taskVersion: detail.task_version,
@@ -410,20 +504,38 @@ export default function AiWorkspace({
         operation: "summarize",
         task_version: detail.task_version + 1,
       };
+      const feedbackRemaining = 400 - (Date.now() - feedbackStartedAt);
+      if (feedbackRemaining > 0)
+        await new Promise((resolve) => setTimeout(resolve, feedbackRemaining));
       setDetail(info);
       persistTask({ ...info, task_id: taskId, template_id: templateId });
       setPhase("result");
     } catch (nextError: any) {
-      setError(nextError?.message || "摘要更新失败");
+      const feedbackRemaining = 400 - (Date.now() - feedbackStartedAt);
+      if (feedbackRemaining > 0)
+        await new Promise((resolve) => setTimeout(resolve, feedbackRemaining));
+      const failedInfo = failedTaskFromError(nextError);
+      if (failedInfo) {
+        setDetail(failedInfo);
+        persistTask(failedInfo);
+        setError("");
+      } else {
+        setError(audioAiError(nextError, "摘要未能更新，请稍后重试"));
+      }
       setPhase("result");
+    } finally {
+      creditCheckRef.current = false;
+      setSetupSubmitting(false);
     }
   }
 
   async function restart(kind: "transcript" | "summary") {
-    if (!taskId || !detail?.task_version) return;
+    if (!taskId || !detail?.task_version || creditCheckRef.current) return;
+    creditCheckRef.current = true;
     setPhase("loading");
     setError("");
     try {
+      if (!await checkCredits(kind)) { setPhase("result"); return; }
       const response =
         kind === "transcript"
           ? await api.retranscribe({
@@ -445,61 +557,187 @@ export default function AiWorkspace({
       persistTask({ ...info, task_id: taskId });
       setPhase("result");
     } catch (nextError: any) {
-      setError(nextError?.message || "重新整理失败");
+      const failedInfo = failedTaskFromError(nextError);
+      if (failedInfo) {
+        setDetail(failedInfo);
+        persistTask(failedInfo);
+        setError("");
+      } else {
+        setError(audioAiError(nextError, "暂时无法重新整理，请稍后再试"));
+      }
       setPhase("result");
+    } finally {
+      creditCheckRef.current = false;
     }
   }
 
-  if (!file) return null;
+  if (!visible || !file) return null;
   const segments = getSegments(detail);
   const summary = getSummary(detail);
   const mindmap = getMindmap(detail);
   const processing = ["pending", "processing"].includes(detail?.status);
   const contentTitle = String(resultObject(detail).title || "").trim();
+  const failed = detail?.status === "failed";
+  const hasTranscript = segments.length > 0;
+  const hasSummary = Boolean(summary.trim());
+  const hasMindmap = Boolean(mindmap.hasMarkdown || mindmap.url);
+  const selectedHasContent =
+    tab === "transcript"
+      ? hasTranscript
+      : tab === "summary"
+      ? hasSummary
+      : hasMindmap;
+  const failureMessage = error || audioAiError(detail);
+
+  function openSummarySetup() {
+    setSetupMode("summary");
+    setPhase("setup");
+  }
+
+  function retryCurrentTab() {
+    void restart(tab === "transcript" ? "transcript" : "summary");
+  }
+
+  function renderResultState(mode: "processing" | "failed" | "empty") {
+    const labels = {
+      transcript: {
+        processing: "正在整理文字",
+        failed: "转写未完成",
+        empty: "暂无转写内容",
+        hint: "完成转写后，可继续生成总结和思维导图。",
+        action: "重新转写",
+      },
+      summary: {
+        processing: "正在生成总结",
+        failed: "总结未生成",
+        empty: "暂无 AI 总结",
+        hint: "选择合适的摘要样式，生成更易阅读的重点内容。",
+        action: "重新生成总结",
+      },
+      mindmap: {
+        processing: "正在生成思维导图",
+        failed: "思维导图未生成",
+        empty: "暂无思维导图",
+        hint: "思维导图会根据转写和总结整理内容结构。",
+        action: "重新生成导图",
+      },
+    }[tab];
+    const icon =
+      mode === "failed"
+        ? "alert-circle"
+        : mode === "processing"
+        ? "loader"
+        : tab === "mindmap"
+        ? "share-2"
+        : tab === "summary"
+        ? "align-left"
+        : "file-text";
+    return (
+      <View style={styles.resultState}>
+        <View
+          style={[
+            styles.resultStateIcon,
+            mode === "failed" && styles.resultStateIconFailed,
+          ]}
+        >
+          {mode === "processing" ? (
+            <ActivityIndicator color="#3478F6" />
+          ) : (
+            <Feather
+              name={icon}
+              size={24}
+              color={mode === "failed" ? "#A13D3D" : "#68746E"}
+            />
+          )}
+        </View>
+        <Text style={styles.resultStateTitle}>{labels[mode]}</Text>
+        <Text style={styles.resultStateText}>
+          {mode === "failed"
+            ? failureMessage
+            : mode === "processing"
+            ? `预计进度 ${estimatedProgress}% · 可以离开页面，完成后会保留结果`
+            : labels.hint}
+        </Text>
+        {mode === "processing" ? (
+          <View style={styles.resultProgressTrack}>
+            <View
+              style={[
+                styles.progressFill,
+                {
+                  width: `${estimatedProgress}%`,
+                },
+              ]}
+            />
+          </View>
+        ) : (
+          <View style={styles.resultStateActions}>
+            <TouchableOpacity
+              style={styles.resultPrimaryAction}
+              onPress={retryCurrentTab}
+            >
+              <Feather name="rotate-ccw" size={16} color="#FFFFFF" />
+              <Text style={styles.resultPrimaryActionText}>
+                {labels.action}
+              </Text>
+            </TouchableOpacity>
+            {tab !== "transcript" ? (
+              <TouchableOpacity
+                style={styles.resultSecondaryAction}
+                onPress={openSummarySetup}
+              >
+                <Text style={styles.resultSecondaryActionText}>
+                  更换摘要样式
+                </Text>
+              </TouchableOpacity>
+            ) : null}
+          </View>
+        )}
+      </View>
+    );
+  }
 
   return (
-    <Modal
-      visible={visible}
-      animationType="slide"
-      presentationStyle="fullScreen"
-      onRequestClose={onClose}
-    >
-      <SafeAreaView style={styles.safeArea}>
-        <StatusBar barStyle="dark-content" backgroundColor="#F7F8F7" />
-        <View style={styles.header}>
-          <TouchableOpacity
-            accessibilityLabel="关闭"
-            style={styles.iconButton}
-            onPress={onClose}
-          >
-            <Feather name="chevron-left" size={25} color="#1E2823" />
-          </TouchableOpacity>
-          <View style={styles.headerText}>
-            <Text numberOfLines={1} style={styles.title}>
-              {contentTitle || recordingTitle(file.fileName)}
-            </Text>
-            <Text style={styles.subtitle}>
-              {detail ? statusLabel(detail.status) : "AI 整理"}
-            </Text>
-          </View>
-          <TouchableOpacity
-            accessibilityLabel="刷新"
-            style={styles.iconButton}
-            onPress={() => void refreshTask()}
-          >
-            <Feather name="refresh-cw" size={19} color="#52605A" />
-          </TouchableOpacity>
+    <View style={styles.safeArea}>
+      <StatusBar barStyle="dark-content" backgroundColor="#F7F8F7" />
+      <View style={styles.header}>
+        <TouchableOpacity
+          accessibilityLabel="关闭"
+          style={styles.iconButton}
+          onPress={onClose}
+        >
+          <Feather name="chevron-left" size={25} color="#1E2823" />
+        </TouchableOpacity>
+        <View style={styles.headerText}>
+          <Text numberOfLines={1} style={styles.title}>
+            {contentTitle || recordingTitle(file.fileName)}
+          </Text>
+          <Text style={styles.subtitle}>
+            {detail ? statusLabel(detail.status) : "AI 整理"}
+          </Text>
         </View>
+        <TouchableOpacity
+          accessibilityLabel="刷新"
+          style={styles.iconButton}
+          onPress={() => void refreshTask()}
+        >
+          <Feather name="refresh-cw" size={19} color="#52605A" />
+        </TouchableOpacity>
+      </View>
 
-        {phase === "loading" ? (
-          <View style={styles.center}>
-            <ActivityIndicator color="#3478F6" />
-            <Text style={styles.centerText}>正在打开这段录音</Text>
-          </View>
-        ) : null}
+      {phase === "loading" ? (
+        <View style={styles.center}>
+          <ActivityIndicator color="#3478F6" />
+          <Text style={styles.centerText}>正在打开这段录音</Text>
+        </View>
+      ) : null}
 
-        {phase === "setup" ? (
-          <ScrollView contentContainerStyle={styles.setup}>
+      {phase === "setup" ? (
+        <View style={styles.setupPage}>
+          <ScrollView
+            style={styles.setupScroll}
+            contentContainerStyle={styles.setup}
+            showsVerticalScrollIndicator={false}
+          >
             <Text style={styles.setupTitle}>
               {setupMode === "create" ? "整理这段录音" : "更换摘要样式"}
             </Text>
@@ -541,6 +779,7 @@ export default function AiWorkspace({
                 {category.templates.map((template) => (
                   <TouchableOpacity
                     key={template.template_id}
+                    disabled={setupSubmitting}
                     style={[
                       styles.templateRow,
                       templateId === template.template_id &&
@@ -569,202 +808,223 @@ export default function AiWorkspace({
                 ))}
               </View>
             ))}
-            {error ? <Text style={styles.error}>{error}</Text> : null}
+          </ScrollView>
+          <View style={styles.setupFooter}>
             <TouchableOpacity
-              style={styles.primaryButton}
+              accessibilityState={{
+                busy: setupSubmitting,
+                disabled: setupSubmitting,
+              }}
+              disabled={setupSubmitting}
+              style={[
+                styles.primaryButton,
+                setupSubmitting && styles.primaryButtonDisabled,
+              ]}
               onPress={() => void submitSetup()}
             >
-              <Feather name="check" size={18} color="#FFFFFF" />
+              {setupSubmitting ? (
+                <ActivityIndicator size="small" color="#FFFFFF" />
+              ) : (
+                <Feather name="check" size={18} color="#FFFFFF" />
+              )}
               <Text style={styles.primaryButtonText}>
-                {setupMode === "create" ? "开始整理" : "更新摘要"}
+                {setupSubmitting
+                  ? setupMode === "create"
+                    ? "正在提交"
+                    : "正在更新"
+                  : setupMode === "create"
+                  ? "开始整理"
+                  : "更新摘要"}
               </Text>
             </TouchableOpacity>
-          </ScrollView>
-        ) : null}
-
-        {phase === "uploading" ? (
-          <View style={styles.center}>
-            <View style={styles.uploadProgress}>
-              <View style={styles.uploadProgressHeader}>
-                <Text style={styles.uploadProgressTitle}>正在上传录音</Text>
-                <Text style={styles.progressValue}>{uploadProgress}%</Text>
-              </View>
-              <View style={styles.progressTrack}>
-                <View
-                  style={[styles.progressFill, { width: `${uploadProgress}%` }]}
-                />
-              </View>
-            </View>
-            <Text style={styles.centerText}>上传完成后会自动开始 AI 整理</Text>
           </View>
-        ) : null}
+        </View>
+      ) : null}
 
-        {phase === "result" ? (
-          <>
-            <View style={styles.tabs}>
-              {(
-                [
-                  ["transcript", "转写"],
-                  ["summary", "AI总结"],
-                  ["mindmap", "思维导图"],
-                ] as const
-              ).map(([key, label]) => (
-                <TouchableOpacity
-                  key={key}
-                  style={[styles.tab, tab === key && styles.tabActive]}
-                  onPress={() => setTab(key)}
+      {phase === "uploading" ? (
+        <View style={styles.center}>
+          <View style={styles.uploadProgress}>
+            <View style={styles.uploadProgressHeader}>
+              <Text style={styles.uploadProgressTitle}>正在上传录音</Text>
+              <Text style={styles.progressValue}>{uploadProgress}%</Text>
+            </View>
+            <View style={styles.progressTrack}>
+              <View
+                style={[styles.progressFill, { width: `${uploadProgress}%` }]}
+              />
+            </View>
+          </View>
+          <Text style={styles.centerText}>上传完成后会自动开始 AI 整理</Text>
+        </View>
+      ) : null}
+
+      {phase === "result" ? (
+        <>
+          <View style={styles.tabs}>
+            {(
+              [
+                ["transcript", "转写", "file-text"],
+                ["summary", "AI 总结", "align-left"],
+                ["mindmap", "思维导图", "share-2"],
+              ] as const
+            ).map(([key, label, icon]) => (
+              <TouchableOpacity
+                key={key}
+                style={[styles.tab, tab === key && styles.tabActive]}
+                onPress={() => setTab(key)}
+              >
+                <Feather
+                  name={icon}
+                  size={15}
+                  color={tab === key ? "#2467E8" : "#87918C"}
+                />
+                <Text
+                  style={[styles.tabText, tab === key && styles.tabTextActive]}
                 >
-                  <Text
-                    style={[
-                      styles.tabText,
-                      tab === key && styles.tabTextActive,
-                    ]}
-                  >
-                    {label}
-                  </Text>
-                </TouchableOpacity>
-              ))}
+                  {label}
+                </Text>
+              </TouchableOpacity>
+            ))}
+          </View>
+          <View style={styles.metaRow}>
+            <View style={styles.metaItem}>
+              <Feather name="clock" size={15} color="#9398A1" />
+              <Text style={styles.metaText}>
+                {recordingDuration(file.duration)}
+              </Text>
             </View>
-            <View style={styles.metaRow}>
-              <View style={styles.metaItem}>
-                <Feather name="clock" size={15} color="#9398A1" />
-                <Text style={styles.metaText}>
-                  {recordingDuration(file.duration)}
-                </Text>
-              </View>
-              <View style={styles.metaItem}>
-                <Feather name="calendar" size={15} color="#9398A1" />
-                <Text style={styles.metaText}>
-                  {recordingDate(file.fileName)}
-                </Text>
-              </View>
-              <View style={styles.metaItem}>
-                <Feather name="mic" size={15} color="#9398A1" />
-                <Text style={styles.metaText}>
-                  {file.fileType === 0 ? "通话" : "录音笔"}
-                </Text>
-              </View>
+            <View style={styles.metaItem}>
+              <Feather name="calendar" size={15} color="#9398A1" />
+              <Text style={styles.metaText}>
+                {recordingDate(file.fileName)}
+              </Text>
             </View>
-            {processing ? (
-              <View style={styles.processing}>
-                <ActivityIndicator color="#3478F6" />
-                <Text style={styles.centerTitle}>
+            <View style={styles.metaItem}>
+              <Feather name="mic" size={15} color="#9398A1" />
+              <Text style={styles.metaText}>
+                {file.fileType === 0 ? "通话" : "录音笔"}
+              </Text>
+            </View>
+          </View>
+          {processing && selectedHasContent ? (
+            <View style={styles.resultNotice}>
+              <ActivityIndicator size="small" color="#3478F6" />
+              <View style={styles.resultNoticeText}>
+                <Text style={styles.resultNoticeTitle}>
                   {statusLabel(detail.status)}
                 </Text>
-                <Text style={styles.centerText}>
-                  {Number(detail.progress || 0)}% · 可以关闭页面，稍后再查看
+                <Text style={styles.resultNoticeHint}>
+                  预计进度 {estimatedProgress}% · 当前显示上一次完整结果
                 </Text>
-                <View style={styles.taskProgressTrack}>
-                  <View
-                    style={[
-                      styles.progressFill,
-                      {
-                        width: `${Math.max(
-                          0,
-                          Math.min(100, Number(detail.progress || 0))
-                        )}%`,
-                      },
-                    ]}
-                  />
-                </View>
               </View>
-            ) : null}
-            {detail?.status === "failed" ? (
-              <View style={styles.processing}>
-                <Feather name="alert-circle" size={34} color="#A13D3D" />
-                <Text style={styles.centerTitle}>整理失败</Text>
-                <Text style={styles.centerText}>
-                  {detail.fail_message || detail.fail_reason || "请稍后重试"}
-                </Text>
-                <TouchableOpacity
-                  style={styles.retryButton}
-                  onPress={() => void restart("transcript")}
+            </View>
+          ) : null}
+          {failed && selectedHasContent ? (
+            <View style={[styles.resultNotice, styles.resultNoticeFailed]}>
+              <Feather name="alert-circle" size={20} color="#A13D3D" />
+              <View style={styles.resultNoticeText}>
+                <Text
+                  style={[
+                    styles.resultNoticeTitle,
+                    styles.resultNoticeTitleFailed,
+                  ]}
                 >
-                  <Text style={styles.retryText}>再试一次</Text>
-                </TouchableOpacity>
+                  本次更新失败，已保留上一次结果
+                </Text>
+                <Text numberOfLines={2} style={styles.resultNoticeHint}>
+                  {failureMessage}
+                </Text>
               </View>
-            ) : null}
-            {!processing &&
-            detail?.status !== "failed" &&
-            tab === "transcript" ? (
-              <ScrollView contentContainerStyle={styles.resultContent}>
-                {segments.length ? (
-                  segments.map((segment: any, index: number) => (
-                    <View
-                      key={`${segment.start_ms || segment.start_time || index}`}
-                      style={styles.segment}
-                    >
-                      <View style={styles.segmentMeta}>
-                        <Text style={styles.speaker}>
-                          {segmentSpeaker(segment, index)}
-                        </Text>
-                        <Text style={styles.time}>{segmentTime(segment)}</Text>
-                      </View>
-                      <Text style={styles.segmentText}>
-                        {segment.text || segment.content || ""}
-                      </Text>
-                    </View>
-                  ))
-                ) : (
-                  <Text style={styles.emptyText}>这段录音还没有文字内容</Text>
-                )}
+              <TouchableOpacity
+                style={styles.resultNoticeAction}
+                onPress={retryCurrentTab}
+              >
+                <Text style={styles.resultNoticeActionText}>重试</Text>
+              </TouchableOpacity>
+            </View>
+          ) : null}
+          {processing && !selectedHasContent
+            ? renderResultState("processing")
+            : null}
+          {failed && !selectedHasContent ? renderResultState("failed") : null}
+          {!processing && !failed && !selectedHasContent
+            ? renderResultState("empty")
+            : null}
+          {tab === "transcript" && hasTranscript ? (
+            <ScrollView contentContainerStyle={styles.resultContent}>
+              {segments.map((segment: any, index: number) => (
+                <View
+                  key={`${segment.start_ms || segment.start_time || index}`}
+                  style={styles.segment}
+                >
+                  <View style={styles.segmentMeta}>
+                    <Text style={styles.speaker}>
+                      {segmentSpeaker(segment, index)}
+                    </Text>
+                    <Text style={styles.time}>{segmentTime(segment)}</Text>
+                  </View>
+                  <Text style={styles.segmentText}>
+                    {segment.text || segment.content || ""}
+                  </Text>
+                </View>
+              ))}
+              {!processing ? (
                 <TouchableOpacity
                   style={styles.textAction}
                   onPress={() => void restart("transcript")}
                 >
                   <Feather name="rotate-ccw" size={16} color="#3478F6" />
-                  <Text style={styles.textActionLabel}>重新整理文字</Text>
+                  <Text style={styles.textActionLabel}>重新转写</Text>
                 </TouchableOpacity>
-              </ScrollView>
-            ) : null}
-            {!processing && detail?.status !== "failed" && tab === "summary" ? (
-              <ScrollView contentContainerStyle={styles.resultContent}>
-                <MarkdownView markdown={summary} />
+              ) : null}
+            </ScrollView>
+          ) : null}
+          {tab === "summary" && hasSummary ? (
+            <ScrollView contentContainerStyle={styles.resultContent}>
+              <MarkdownView markdown={summary} />
+              {!processing ? (
                 <TouchableOpacity
                   style={styles.textAction}
-                  onPress={() => {
-                    setSetupMode("summary");
-                    setPhase("setup");
-                  }}
+                  onPress={openSummarySetup}
                 >
                   <Feather name="repeat" size={16} color="#3478F6" />
                   <Text style={styles.textActionLabel}>更换摘要样式</Text>
                 </TouchableOpacity>
-              </ScrollView>
-            ) : null}
-            {!processing && detail?.status !== "failed" && tab === "mindmap" ? (
-              <View style={styles.webContainer}>
-                {!mindmap.hasMarkdown && mindmap.url ? (
-                  <WebView
-                    source={{ uri: mindmap.url }}
-                    originWhitelist={["*"]}
-                  />
-                ) : (
-                  <WebView
-                    source={{ html: markmapHtml(mindmap.markdown) }}
-                    originWhitelist={["*"]}
-                    javaScriptEnabled
-                    domStorageEnabled
-                  />
-                )}
-              </View>
-            ) : null}
-            {error ? (
-              <View style={styles.errorBar}>
-                <Text style={styles.errorBarText}>{error}</Text>
-              </View>
-            ) : null}
-          </>
-        ) : null}
-      </SafeAreaView>
-    </Modal>
+              ) : null}
+            </ScrollView>
+          ) : null}
+          {tab === "mindmap" && hasMindmap ? (
+            <View style={styles.webContainer}>
+              {!mindmap.hasMarkdown && mindmap.url ? (
+                <WebView
+                  source={{ uri: mindmap.url }}
+                  originWhitelist={["*"]}
+                />
+              ) : (
+                <WebView
+                  source={{ html: markmapHtml(mindmap.markdown) }}
+                  originWhitelist={["*"]}
+                  javaScriptEnabled
+                  domStorageEnabled
+                />
+              )}
+            </View>
+          ) : null}
+        </>
+      ) : null}
+      <FloatingNotice
+        message={error}
+        tone="error"
+        onDismiss={() => setError("")}
+        bottom={phase === "setup" ? 86 : 16}
+      />
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
   safeArea: {
     flex: 1,
-    paddingTop: Platform.OS === "android" ? StatusBar.currentHeight || 0 : 0,
     backgroundColor: "#F5F6FA",
   },
   header: {
@@ -810,7 +1070,18 @@ const styles = StyleSheet.create({
     textAlign: "center",
     letterSpacing: 0,
   },
-  setup: { paddingHorizontal: 22, paddingTop: 24, paddingBottom: 40 },
+  setupPage: { flex: 1 },
+  setupScroll: { flex: 1 },
+  setup: { paddingHorizontal: 22, paddingTop: 24, paddingBottom: 24 },
+  setupFooter: {
+    height: 70,
+    minHeight: 70,
+    flexShrink: 0,
+    paddingHorizontal: 22,
+    paddingTop: 10,
+    paddingBottom: 12,
+    backgroundColor: "#F5F6FA",
+  },
   setupTitle: {
     color: "#202B26",
     fontSize: 20,
@@ -898,25 +1169,20 @@ const styles = StyleSheet.create({
   },
   primaryButton: {
     height: 48,
-    marginTop: 20,
+    minHeight: 48,
+    flexShrink: 0,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
     borderRadius: 5,
     backgroundColor: "#3478F6",
   },
+  primaryButtonDisabled: { opacity: 0.72 },
   primaryButtonText: {
     marginLeft: 8,
     color: "#FFFFFF",
     fontSize: 14,
     fontWeight: "700",
-    letterSpacing: 0,
-  },
-  error: {
-    marginTop: 14,
-    color: "#A13D3D",
-    fontSize: 12,
-    lineHeight: 18,
     letterSpacing: 0,
   },
   uploadProgress: {
@@ -948,17 +1214,9 @@ const styles = StyleSheet.create({
     borderRadius: 2,
   },
   progressFill: { height: 4, backgroundColor: "#3478F6" },
-  taskProgressTrack: {
-    width: 180,
-    height: 3,
-    marginTop: 18,
-    overflow: "hidden",
-    backgroundColor: "#E3E7E4",
-    borderRadius: 2,
-  },
   tabs: {
-    height: 46,
-    paddingHorizontal: 18,
+    height: 50,
+    paddingHorizontal: 12,
     flexDirection: "row",
     borderBottomWidth: StyleSheet.hairlineWidth,
     borderBottomColor: "#DCE1DE",
@@ -982,19 +1240,130 @@ const styles = StyleSheet.create({
   },
   tab: {
     flex: 1,
+    flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
     borderBottomWidth: 2,
     borderBottomColor: "transparent",
   },
   tabActive: { borderBottomColor: "#3478F6" },
-  tabText: { color: "#7B8580", fontSize: 13, letterSpacing: 0 },
+  tabText: { marginLeft: 6, color: "#7B8580", fontSize: 13, letterSpacing: 0 },
   tabTextActive: { color: "#3478F6", fontWeight: "700" },
-  processing: {
-    flex: 1,
-    paddingHorizontal: 28,
+  resultNotice: {
+    minHeight: 58,
+    paddingHorizontal: 18,
+    paddingVertical: 10,
+    flexDirection: "row",
+    alignItems: "center",
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: "#DDE3E0",
+    backgroundColor: "#F3F7FF",
+  },
+  resultNoticeFailed: {
+    borderBottomColor: "#E5C3C3",
+    backgroundColor: "#FFF5F5",
+  },
+  resultNoticeText: { flex: 1, minWidth: 0, marginLeft: 10 },
+  resultNoticeTitle: {
+    color: "#334D74",
+    fontSize: 12,
+    fontWeight: "700",
+    letterSpacing: 0,
+  },
+  resultNoticeTitleFailed: { color: "#8F3535" },
+  resultNoticeHint: {
+    marginTop: 3,
+    color: "#7B8680",
+    fontSize: 11,
+    lineHeight: 16,
+    letterSpacing: 0,
+  },
+  resultNoticeAction: {
+    height: 34,
+    marginLeft: 10,
+    paddingHorizontal: 13,
     alignItems: "center",
     justifyContent: "center",
+    borderWidth: 1,
+    borderColor: "#D7A9A9",
+    borderRadius: 5,
+    backgroundColor: "#FFFFFF",
+  },
+  resultNoticeActionText: {
+    color: "#933C3C",
+    fontSize: 12,
+    fontWeight: "700",
+    letterSpacing: 0,
+  },
+  resultState: {
+    flex: 1,
+    paddingHorizontal: 32,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  resultStateIcon: {
+    width: 54,
+    height: 54,
+    alignItems: "center",
+    justifyContent: "center",
+    borderRadius: 27,
+    backgroundColor: "#EEF1EF",
+  },
+  resultStateIconFailed: { backgroundColor: "#FFF0F0" },
+  resultStateTitle: {
+    marginTop: 16,
+    color: "#27322D",
+    fontSize: 17,
+    fontWeight: "700",
+    letterSpacing: 0,
+  },
+  resultStateText: {
+    maxWidth: 320,
+    marginTop: 8,
+    color: "#7B8580",
+    fontSize: 12,
+    lineHeight: 19,
+    textAlign: "center",
+    letterSpacing: 0,
+  },
+  resultProgressTrack: {
+    width: 190,
+    height: 4,
+    marginTop: 20,
+    overflow: "hidden",
+    borderRadius: 2,
+    backgroundColor: "#E3E7E4",
+  },
+  resultStateActions: { marginTop: 20, alignItems: "center" },
+  resultPrimaryAction: {
+    minWidth: 156,
+    height: 44,
+    paddingHorizontal: 18,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    borderRadius: 6,
+    backgroundColor: "#3478F6",
+  },
+  resultPrimaryActionText: {
+    marginLeft: 7,
+    color: "#FFFFFF",
+    fontSize: 13,
+    fontWeight: "700",
+    letterSpacing: 0,
+  },
+  resultSecondaryAction: {
+    height: 40,
+    marginTop: 7,
+    paddingHorizontal: 16,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  resultSecondaryActionText: {
+    color: "#63706A",
+    fontSize: 12,
+    fontWeight: "600",
+    letterSpacing: 0,
   },
   resultContent: {
     paddingHorizontal: 22,
@@ -1073,32 +1442,6 @@ const styles = StyleSheet.create({
     color: "#3478F6",
     fontSize: 13,
     fontWeight: "600",
-    letterSpacing: 0,
-  },
-  retryButton: {
-    height: 42,
-    marginTop: 20,
-    paddingHorizontal: 20,
-    alignItems: "center",
-    justifyContent: "center",
-    borderRadius: 6,
-    backgroundColor: "#3478F6",
-  },
-  retryText: {
-    color: "#FFFFFF",
-    fontSize: 13,
-    fontWeight: "700",
-    letterSpacing: 0,
-  },
-  errorBar: {
-    paddingHorizontal: 18,
-    paddingVertical: 10,
-    backgroundColor: "#8E3C3C",
-  },
-  errorBarText: {
-    color: "#FFFFFF",
-    fontSize: 12,
-    textAlign: "center",
     letterSpacing: 0,
   },
 });

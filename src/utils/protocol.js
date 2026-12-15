@@ -7,6 +7,7 @@ const UUIDS = Object.freeze({
 
 const COMMAND = Object.freeze({
   DEVICE_INFO: 0x01,
+  MANUFACTURE: 0x52,
   FILE_LIST: 0x02,
   SET_TIME: 0x03,
   START_RECORDING: 0x04,
@@ -59,7 +60,7 @@ function hexToBytes(value) {
 
 function bytesToHex(bytes) {
   return Array.from(bytes || [], (value) =>
-    Number(value).toString(16).padStart(2, "0"),
+    Number(value).toString(16).padStart(2, "0")
   )
     .join("")
     .toUpperCase();
@@ -128,7 +129,7 @@ function buildRequest(command, data = new Uint8Array()) {
   }
   return concatBytes(
     Uint8Array.from([0xca, 0xac, command, payload.length]),
-    payload,
+    payload
   );
 }
 
@@ -205,14 +206,32 @@ function parseRecordingInfo(payload, command = COMMAND.RECORDING_INFO) {
       ? payload[0] === 0
         ? 1
         : payload[0] === 2
-          ? 2
-          : 0
-      : command === COMMAND.PAUSE_RECORDING
         ? 2
-        : command === COMMAND.STOP_RECORDING
-          ? 0
-          : 1;
+        : 0
+      : command === COMMAND.PAUSE_RECORDING
+      ? 2
+      : command === COMMAND.STOP_RECORDING
+      ? 0
+      : 1;
   return { state, file };
+}
+
+function parseManufacture(payload) {
+  if (!payload) throw new Error("未能读取设备标识，请重试");
+  // The document lists 18 bytes but also mentions a success status prefix.
+  // Accept both explicitly sized variants; never use a partial identifier.
+  let bytes = payload;
+  if (bytes.length === 19 && bytes[0] === 0) bytes = bytes.slice(1);
+  if (bytes.length !== 18) throw new Error("设备未返回有效标识，请重试");
+  const sn = bytesToAscii(bytes.slice(8));
+  if (!/^[\x20-\x7e]{10}$/.test(sn))
+    throw new Error("设备序列号无效，请联系售后");
+  return {
+    manufacture: bytesToHex(bytes),
+    manufacturer: bytesToHex(bytes.slice(0, 2)),
+    mac: bytesToHex(bytes.slice(2, 8)),
+    sn,
+  };
 }
 
 function parseDeviceInfo(payload) {
@@ -265,14 +284,14 @@ function buildSetTimeRequest(date = new Date()) {
       date.getHours(),
       date.getMinutes(),
       date.getSeconds(),
-    ]),
+    ])
   );
 }
 
 function buildFileDataRequest(fileName, seek = 0) {
   return buildRequest(
     COMMAND.FILE_DATA,
-    concatBytes(asciiToBytes(fileName, 14), writeUInt32BE(seek)),
+    concatBytes(asciiToBytes(fileName, 14), writeUInt32BE(seek))
   );
 }
 
@@ -309,7 +328,7 @@ function parseQuery(query) {
         }
       };
       result[decode(pair.slice(0, separator))] = decode(
-        pair.slice(separator + 1),
+        pair.slice(separator + 1)
       );
       return result;
     }, {});
@@ -332,6 +351,7 @@ module.exports = {
   normalizeHex,
   parseControlFrame,
   parseDeviceInfo,
+  parseManufacture,
   parseDeviceStatus,
   parseFileRecord,
   parseQuery,

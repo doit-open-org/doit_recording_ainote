@@ -45,8 +45,13 @@ function createAudioAiApi({ domain, token, lang = "zh" }) {
     assertReady();
     const query = { token, lang, ...params };
     const pairs = Object.entries(query)
-      .filter(([, value]) => value !== undefined && value !== null && value !== "")
-      .map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(String(value))}`);
+      .filter(
+        ([, value]) => value !== undefined && value !== null && value !== ""
+      )
+      .map(
+        ([key, value]) =>
+          `${encodeURIComponent(key)}=${encodeURIComponent(String(value))}`
+      );
     return `${baseUrl}${path}${pairs.length ? `?${pairs.join("&")}` : ""}`;
   }
 
@@ -66,6 +71,15 @@ function createAudioAiApi({ domain, token, lang = "zh" }) {
 
   function getTemplates() {
     return request(`${API_PREFIX}/template/list`);
+  }
+
+  function getDeviceEntitlements({ pid, manufacture }) {
+    if (!pid || !manufacture) throw new Error("请先连接录音笔获取设备标识，再开始整理");
+    return request('/api/app/device/entitlements', { params: { pid, tp_device_id: manufacture } });
+  }
+
+  function getUserSubscriptions() {
+    return request('/api/app/user/my_subscription', { params: { group_id: 1 } });
   }
 
   function getLanguages() {
@@ -110,12 +124,15 @@ function createAudioAiApi({ domain, token, lang = "zh" }) {
     templateId,
     sourceLang = "auto",
     fileSource = "note",
+    pid,
+    tpDeviceId,
     fileCreateTimestamp,
     onProgress,
   }) {
     assertReady();
     const path = String(filePath || "").replace(/^file:\/\//, "");
     if (!path) throw new Error("录音文件尚未下载到手机");
+    if (!pid || !tpDeviceId) throw new Error("设备标识不完整，请重新连接录音笔后再试");
     const upload = RNFS.uploadFiles({
       toUrl: `${baseUrl}${API_PREFIX}/task/create`,
       method: "POST",
@@ -126,6 +143,8 @@ function createAudioAiApi({ domain, token, lang = "zh" }) {
         template_id: String(templateId),
         source_lang: String(sourceLang || "auto"),
         file_source: String(fileSource),
+        pid: String(pid),
+        tp_device_id: String(tpDeviceId),
         ...(fileCreateTimestamp !== undefined
           ? { file_create_timestamp: String(fileCreateTimestamp) }
           : {}),
@@ -133,15 +152,26 @@ function createAudioAiApi({ domain, token, lang = "zh" }) {
       files: [
         {
           name: "file",
-          filename: `${fileName || "recording"}.aac`,
+          filename: /\.(aac|mp3|m4a|wav)$/i.test(fileName || "")
+            ? fileName
+            : `${fileName || "recording"}.aac`,
           filepath: path,
-          filetype: "audio/aac",
+          filetype:
+            { mp3: "audio/mpeg", m4a: "audio/mp4", wav: "audio/wav" }[
+              String(fileName || "")
+                .split(".")
+                .pop()
+                .toLowerCase()
+            ] || "audio/aac",
         },
       ],
       begin: () => onProgress?.(0),
       progress: ({ totalBytesSent, totalBytesExpectedToSend }) => {
         const progress = totalBytesExpectedToSend
-          ? Math.min(99, Math.round((totalBytesSent / totalBytesExpectedToSend) * 100))
+          ? Math.min(
+              99,
+              Math.round((totalBytesSent / totalBytesExpectedToSend) * 100)
+            )
           : 0;
         onProgress?.(progress);
       },
@@ -149,7 +179,10 @@ function createAudioAiApi({ domain, token, lang = "zh" }) {
     return {
       jobId: upload.jobId,
       promise: upload.promise.then((result) => {
-        if (Number(result.statusCode) < 200 || Number(result.statusCode) >= 300) {
+        if (
+          Number(result.statusCode) < 200 ||
+          Number(result.statusCode) >= 300
+        ) {
           throw new Error(`文件上传失败（${result.statusCode}）`);
         }
         onProgress?.(100);
@@ -165,6 +198,8 @@ function createAudioAiApi({ domain, token, lang = "zh" }) {
     getLanguages,
     getTaskInfo,
     getTemplates,
+    getDeviceEntitlements,
+    getUserSubscriptions,
     resummarize,
     retranscribe,
   };

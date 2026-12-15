@@ -8,6 +8,7 @@ const {
   createControlFrameDecoder,
   parseControlFrame,
   parseDeviceInfo,
+  parseManufacture,
   parseFileRecord,
   parseWifiCredentials,
 } = require("../src/utils/protocol");
@@ -17,22 +18,49 @@ test("builds confirmed Ai-M8 request frames", () => {
   assert.equal(bytesToHex(buildRequest(COMMAND.SET_ANC, [0x0f])), "CAAC0F010F");
   assert.equal(
     bytesToHex(buildFileDataRequest("20260915102115", 0x10000)),
-    "CAAC0812323032363039313531303231313500010000",
+    "CAAC0812323032363039313531303231313500010000"
+  );
+});
+
+test("manufacture preserves the complete identifier with or without a success prefix", () => {
+  const payload = Uint8Array.from([
+    0x0a,
+    0x3b,
+    0x50,
+    0xc0,
+    0xf0,
+    0xaf,
+    0xe1,
+    0x09,
+    ...Buffer.from("CADEFF0000"),
+  ]);
+  const identity = parseManufacture(payload);
+  assert.equal(identity.manufacture, "0A3B50C0F0AFE10943414445464630303030");
+  assert.equal(identity.sn, "CADEFF0000");
+  assert.deepEqual(
+    parseManufacture(Uint8Array.from([0, ...payload])),
+    identity
+  );
+  assert.throws(() => parseManufacture(Uint8Array.from([1])));
+  assert.throws(() => parseManufacture(payload.slice(1)));
+  assert.equal(
+    bytesToHex(buildRequest(COMMAND.MANUFACTURE, [0])),
+    "CAAC520100"
   );
 });
 
 test("parses Ai-M8 Wi-Fi hotspot credentials", () => {
   assert.deepEqual(
     parseWifiCredentials(
-      Uint8Array.from([0, ...Buffer.from("Ai-M8-1234,12345678")]),
+      Uint8Array.from([0, ...Buffer.from("Ai-M8-1234,12345678")])
     ),
-    { ssid: "Ai-M8-1234", password: "12345678" },
+    { ssid: "Ai-M8-1234", password: "12345678" }
   );
 });
 
 test("parses a captured file-list record", () => {
   const frame = parseControlFrame(
-    "ACCA02180032303236303931353130323131350001B22D0000001B00",
+    "ACCA02180032303236303931353130323131350001B22D0000001B00"
   );
   assert.equal(frame.command, COMMAND.FILE_LIST);
   assert.deepEqual(parseFileRecord(frame.payload), {
@@ -45,7 +73,7 @@ test("parses a captured file-list record", () => {
 
 test("parses captured device information", () => {
   const frame = parseControlFrame(
-    "ACCA01340077F7E00077F7C0004B000100060000010000000000000000000000000000000000000000020500000300000000000000000000",
+    "ACCA01340077F7E00077F7C0004B000100060000010000000000000000000000000000000000000000020500000300000000000000000000"
   );
   const info = parseDeviceInfo(frame.payload);
   assert.equal(info.totalKb, 7862240);

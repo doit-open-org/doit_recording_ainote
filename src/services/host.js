@@ -12,7 +12,12 @@ function sendHostType(type, deviceId = "") {
   }
   try {
     NativeLocalStorage.sendDataByType(
-      JSON.stringify({ cmd: 3, type: String(type), device_id: deviceId, msg: {} })
+      JSON.stringify({
+        cmd: 3,
+        type: String(type),
+        device_id: deviceId,
+        msg: {},
+      })
     );
   } catch (error) {
     console.warn("[AiNotePanel] host action failed", type, error);
@@ -29,6 +34,41 @@ function editPanel(deviceId) {
 
 function notifyPanelReady(deviceId) {
   sendHostType(2002, deviceId);
+}
+
+const subscriptionBridge = {
+  sendCommand(command) {
+    if (!NativeLocalStorage?.sendDataByType) throw new Error("当前版本暂不支持订阅，请更新应用后重试");
+    return NativeLocalStorage.sendDataByType(JSON.stringify(command));
+  },
+  subscribeNativeEvent(name, listener) {
+    const native = NativeModules?.NativeEventSendModule;
+    if (Platform.OS === 'ios' && native) {
+      native.myInit?.();
+      const subscription = new NativeEventEmitter(native).addListener(name, listener);
+      return () => subscription.remove();
+    }
+    const subscription = DeviceEventEmitter.addListener(name, listener);
+    return () => subscription.remove();
+  },
+};
+
+function openSubscription(deviceId, manufacture) {
+  if (!NativeLocalStorage?.sendDataByType)
+    throw new Error("当前版本暂不支持订阅，请更新应用后重试");
+  if (!/^[0-9A-F]{36}$/.test(manufacture || ""))
+    throw new Error("设备标识无效，请重新连接录音笔");
+  // Existing host action: onOpenRnPage. Do not wait for a page-loaded callback.
+  return NativeLocalStorage.sendDataByType(
+    JSON.stringify({
+      type: 1506,
+      msg: {
+        deviceId,
+        url: "2025040317450216",
+        params: { group_id: 1, tp_device_id: manufacture },
+      },
+    })
+  );
 }
 
 function parseHostEvent(raw) {
@@ -73,5 +113,7 @@ export {
   editPanel,
   getDeviceNameFromEvent,
   notifyPanelReady,
+  openSubscription,
+  subscriptionBridge,
   onDeviceNameChange,
 };

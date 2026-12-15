@@ -19,6 +19,7 @@ import {
   hexToBytes,
   normalizeHex,
   parseDeviceInfo,
+  parseManufacture,
   parseDeviceStatus,
   parseFileRecord,
   parseRecordingInfo,
@@ -40,6 +41,8 @@ const READY_TIMEOUT_MS = 6000;
 const POLL_INTERVAL_MS = 150;
 const DOWNLOAD_IDLE_TIMEOUT_MS = 12000;
 const DOWNLOAD_FLUSH_BYTES = 48 * 1024;
+const DOWNLOAD_PROGRESS_INTERVAL_MS = 100;
+const BLE_DOWNLOAD_BATCH_SIZE = 24;
 const WIFI_CONNECT_TIMEOUT_MS = 35000;
 const WIFI_RESPONSE_TIMEOUT_MS = 8000;
 const WIFI_DOWNLOAD_FINISH_DELAY_MS = 700;
@@ -134,6 +137,11 @@ function createAiM8BleClient({
   const notificationTasks = new Map();
   let writeRequests = new Map();
   let activeDownload = null;
+  let downloadGeneration = 0;
+  let bleDownloadPackets = [];
+  let bleDownloadDrainTimer = null;
+  let wifiDownloadPackets = [];
+  let wifiDownloadDrainTimer = null;
   let wifiState = "idle";
   let wifiConnectedAt = 0;
   let wifiSessionId = "";
@@ -526,22 +534,40 @@ function createAiM8BleClient({
     }
   }
 
+  function clearDownloadPacketQueues() {
+    if (bleDownloadDrainTimer) clearTimeout(bleDownloadDrainTimer);
+    if (wifiDownloadDrainTimer) clearTimeout(wifiDownloadDrainTimer);
+    bleDownloadDrainTimer = null;
+    wifiDownloadDrainTimer = null;
+    bleDownloadPackets = [];
+    wifiDownloadPackets = [];
+  }
+
   function flushDownload() {
     const task = activeDownload;
-    if (!task || !task.bufferHex) return;
-    const hex = task.bufferHex;
-    task.bufferHex = "";
+    if (!task || !task.bufferChunks.length) return;
+    const bytes = concatBytes(...task.bufferChunks);
+    task.bufferChunks = [];
     task.bufferedBytes = 0;
     task.writeChain = task.writeChain.then(() =>
-      RNFS.appendFile(task.tempPath, bytesToBase64(hexToBytes(hex)), "base64")
+      RNFS.appendFile(task.tempPath, bytesToBase64(bytes), "base64")
     );
   }
 
   function armDownloadTimeout() {
     const task = activeDownload;
     if (!task) return;
-    clearTimeout(task.timer);
-    task.timer = setTimeout(() => {
+    task.lastDataAt = Date.now();
+    if (task.timer) return;
+    const checkIdle = () => {
+      if (activeDownload !== task) return;
+      const remaining =
+        DOWNLOAD_IDLE_TIMEOUT_MS - (Date.now() - task.lastDataAt);
+      if (remaining > 0) {
+        task.timer = setTimeout(checkIdle, remaining);
+        return;
+      }
+      task.timer = null;
       if (task.transport === "wifi") {
         const phase = task.wifiPhase === "start" ? "等待开始包" : "接收文件";
         const progress = `${task.received}/${task.expectedSize}`;
@@ -552,31 +578,93 @@ function createAiM8BleClient({
         return;
       }
       failDownload(new Error("文件数据接收超时"));
-    }, DOWNLOAD_IDLE_TIMEOUT_MS);
+    };
+    task.timer = setTimeout(checkIdle, DOWNLOAD_IDLE_TIMEOUT_MS);
   }
 
-  function receiveFileData(pkg) {
+  function emitDownloadProgress(task, force = false) {
+    const progress = task.expectedSize
+      ? Math.min(99, Math.round((task.received / task.expectedSize) * 100))
+      : 0;
+    const now = Date.now();
+    if (
+      !force &&
+      progress === task.lastProgress &&
+      now - task.lastProgressAt < DOWNLOAD_PROGRESS_INTERVAL_MS
+    )
+      return;
+    if (
+      !force &&
+      progress < 99 &&
+      now - task.lastProgressAt < DOWNLOAD_PROGRESS_INTERVAL_MS
+    )
+      return;
+    task.lastProgress = progress;
+    task.lastProgressAt = now;
+    task.onProgress?.({
+      received: task.received,
+      total: task.expectedSize,
+      progress,
+    });
+  }
+
+  function receiveFileBytes(incoming) {
     const task = activeDownload;
     if (!task) return;
-    const hex = normalizeHex(pkg);
-    if (!hex) return;
-    const bytes = hex.length / 2;
+    const bytes = incoming.length;
+    if (!bytes) return;
     if (task.expectedSize && task.received + bytes > task.expectedSize) {
       failDownload(new Error("设备返回的文件数据超过声明大小"));
       return;
     }
-    task.bufferHex += hex;
+    task.bufferChunks.push(incoming);
     task.bufferedBytes += bytes;
     task.received += bytes;
     if (task.bufferedBytes >= DOWNLOAD_FLUSH_BYTES) flushDownload();
-    task.onProgress?.({
-      received: task.received,
-      total: task.expectedSize,
-      progress: task.expectedSize
-        ? Math.min(99, Math.round((task.received / task.expectedSize) * 100))
-        : 0,
-    });
+    emitDownloadProgress(task);
     armDownloadTimeout();
+  }
+
+  function receiveFileData(pkg) {
+    const hex = normalizeHex(pkg);
+    if (hex) receiveFileBytes(hexToBytes(hex));
+  }
+
+  function drainBleDownloadPackets() {
+    bleDownloadDrainTimer = null;
+    const task = activeDownload;
+    if (!task || task.transport !== "ble") {
+      bleDownloadPackets = [];
+      return;
+    }
+    const batch = bleDownloadPackets.splice(0, BLE_DOWNLOAD_BATCH_SIZE);
+    batch.forEach(receiveFileData);
+    if (activeDownload !== task) return;
+    if (bleDownloadPackets.length) {
+      bleDownloadDrainTimer = setTimeout(drainBleDownloadPackets, 0);
+    } else if (task.endPending) {
+      void finishDownload();
+    }
+  }
+
+  function enqueueBleDownloadPacket(pkg) {
+    bleDownloadPackets.push(pkg);
+    if (!bleDownloadDrainTimer)
+      bleDownloadDrainTimer = setTimeout(drainBleDownloadPackets, 0);
+  }
+
+  function drainWifiDownloadPackets() {
+    wifiDownloadDrainTimer = null;
+    const packet = wifiDownloadPackets.shift();
+    if (packet) handleWifiBytes(base64ToBytes(packet));
+    if (wifiDownloadPackets.length)
+      wifiDownloadDrainTimer = setTimeout(drainWifiDownloadPackets, 0);
+  }
+
+  function enqueueWifiDownloadPacket(base64) {
+    wifiDownloadPackets.push(base64);
+    if (!wifiDownloadDrainTimer)
+      wifiDownloadDrainTimer = setTimeout(drainWifiDownloadPackets, 0);
   }
 
   async function finishDownload() {
@@ -596,6 +684,7 @@ function createAiM8BleClient({
       if (await RNFS.exists(task.finalPath)) await RNFS.unlink(task.finalPath);
       await RNFS.moveFile(task.tempPath, task.finalPath);
       activeDownload = null;
+      clearDownloadPacketQueues();
       task.onProgress?.({
         received: task.received,
         total: task.expectedSize,
@@ -604,6 +693,7 @@ function createAiM8BleClient({
       task.resolve({ path: task.finalPath, size: task.received });
     } catch (error) {
       activeDownload = null;
+      clearDownloadPacketQueues();
       task.reject(error);
     }
   }
@@ -612,6 +702,7 @@ function createAiM8BleClient({
     const task = activeDownload;
     if (!task) return;
     activeDownload = null;
+    clearDownloadPacketQueues();
     clearTimeout(task.timer);
     clearTimeout(task.completionTimer);
     if (task.tempPath) {
@@ -648,7 +739,14 @@ function createAiM8BleClient({
         frame.payload.length === 1 &&
         frame.payload[0] === 2
       ) {
-        void finishDownload();
+        if (
+          activeDownload.transport === "ble" &&
+          (bleDownloadPackets.length || bleDownloadDrainTimer)
+        ) {
+          activeDownload.endPending = true;
+        } else {
+          void finishDownload();
+        }
       }
     });
   }
@@ -878,7 +976,7 @@ function createAiM8BleClient({
     if (data.sessionId) wifiSessionId = String(data.sessionId);
 
     if (state === "data") {
-      handleWifiBytes(base64ToBytes(data.base64));
+      enqueueWifiDownloadPacket(data.base64);
       return;
     }
     if (state === "wifiConnecting" || state === "wifiConnected") {
@@ -963,7 +1061,8 @@ function createAiM8BleClient({
     if (type !== 2200 || !isConnected) return;
     if (data.serviceUuid && !sameUuid(data.serviceUuid, UUIDS.service)) return;
     if (sameUuid(data.chacUuid, UUIDS.control)) handleControl(data.pkg);
-    if (sameUuid(data.chacUuid, UUIDS.offline)) receiveFileData(data.pkg);
+    if (sameUuid(data.chacUuid, UUIDS.offline))
+      enqueueBleDownloadPacket(data.pkg);
   }
 
   function enableNotification(
@@ -1289,6 +1388,16 @@ function createAiM8BleClient({
     return parseDeviceInfo(frame.payload);
   }
 
+  async function queryManufacture() {
+    const frame = await request(
+      COMMAND.MANUFACTURE,
+      Uint8Array.from([0]),
+      () => true,
+      "读取设备标识"
+    );
+    return parseManufacture(frame.payload);
+  }
+
   async function queryRecordingInfo() {
     const frame = await request(
       COMMAND.RECORDING_INFO,
@@ -1398,27 +1507,31 @@ function createAiM8BleClient({
     if (activeDownload?.transport === "wifi") {
       failDownload(new Error("Wi-Fi 下载已取消"));
     }
-    if (isConnected) {
+    try {
+      if (!isConnected) throw new Error("请先恢复蓝牙连接，再关闭设备快传");
       await request(
         COMMAND.WIFI_SWITCH,
         Uint8Array.from([0]),
         () => true,
         "关闭 Wi-Fi 快传"
-      ).catch(() => undefined);
+      );
+      const sessionId = wifiSessionId;
+      if (sessionId) {
+        await sendWifiNative(
+          1514,
+          { sessionId, removeWifi: true },
+          WIFI_RESPONSE_TIMEOUT_MS,
+          "关闭 Wi-Fi 快传超时"
+        );
+      }
+      wifiSessionId = "";
+      wifiInfo = null;
+      wifiControlBuffer = new Uint8Array();
+      setWifiState("idle");
+    } catch (error) {
+      setWifiState("error", { message: "快传未能关闭，请重试" });
+      throw new Error("快传未能关闭，请检查设备连接后重试");
     }
-    const sessionId = wifiSessionId;
-    if (sessionId) {
-      await sendWifiNative(
-        1514,
-        { sessionId, removeWifi: true },
-        WIFI_RESPONSE_TIMEOUT_MS,
-        "关闭 Wi-Fi 快传超时"
-      ).catch(() => undefined);
-    }
-    wifiSessionId = "";
-    wifiInfo = null;
-    wifiControlBuffer = new Uint8Array();
-    setWifiState("idle");
   }
 
   function sendWifiFrame(frame) {
@@ -1434,7 +1547,9 @@ function createAiM8BleClient({
   }
 
   function downloadFileOverBle(file, onProgress) {
+    const generation = downloadGeneration;
     return enqueue(async (version) => {
+      if (generation !== downloadGeneration) throw new Error("下载已取消");
       if (activeDownload) throw new Error("已有文件正在下载");
       await ensureReady(version);
       await enableNotification(UUIDS.offline, version);
@@ -1445,6 +1560,7 @@ function createAiM8BleClient({
       if (await RNFS.exists(tempPath)) await RNFS.unlink(tempPath);
       await RNFS.writeFile(tempPath, "", "base64");
       assertSession(version);
+      if (generation !== downloadGeneration) throw new Error("下载已取消");
       let resolveDone;
       let rejectDone;
       const done = new Promise((resolve, reject) => {
@@ -1452,13 +1568,18 @@ function createAiM8BleClient({
         rejectDone = reject;
       });
       done.catch(() => undefined);
+      clearDownloadPacketQueues();
       activeDownload = {
-        bufferHex: "",
+        bufferChunks: [],
         bufferedBytes: 0,
+        endPending: false,
         expectedSize: file.size,
         finalPath,
         finishing: false,
         onProgress,
+        lastDataAt: Date.now(),
+        lastProgress: -1,
+        lastProgressAt: 0,
         received: 0,
         reject: rejectDone,
         resolve: resolveDone,
@@ -1488,7 +1609,9 @@ function createAiM8BleClient({
   }
 
   function downloadFileOverWifi(file, onProgress) {
+    const generation = downloadGeneration;
     return enqueue(async () => {
+      if (generation !== downloadGeneration) throw new Error("下载已取消");
       if (activeDownload) throw new Error("已有文件正在下载");
       if (wifiState !== "ready" || !wifiSessionId) {
         throw new Error("Wi-Fi 快传尚未连接");
@@ -1499,20 +1622,26 @@ function createAiM8BleClient({
       await RNFS.mkdir(directory);
       if (await RNFS.exists(tempPath)) await RNFS.unlink(tempPath);
       await RNFS.writeFile(tempPath, "", "base64");
+      if (generation !== downloadGeneration) throw new Error("下载已取消");
       let resolveDone;
       let rejectDone;
       const done = new Promise((resolve, reject) => {
         resolveDone = resolve;
         rejectDone = reject;
       });
+      done.catch(() => undefined);
+      clearDownloadPacketQueues();
       activeDownload = {
-        bufferHex: "",
+        bufferChunks: [],
         bufferedBytes: 0,
         completionTimer: null,
         expectedSize: Number(file.size || 0),
         finalPath,
         finishing: false,
         onProgress,
+        lastDataAt: Date.now(),
+        lastProgress: -1,
+        lastProgressAt: 0,
         received: 0,
         reject: rejectDone,
         resolve: resolveDone,
@@ -1528,6 +1657,7 @@ function createAiM8BleClient({
       try {
         const settleDelay = 1000 - (Date.now() - wifiConnectedAt);
         if (settleDelay > 0) await wait(settleDelay);
+        if (generation !== downloadGeneration) throw new Error("下载已取消");
         await sendWifiFrame(buildFileDataRequest(file.fileName, 0));
         return await done;
       } catch (error) {
@@ -1544,8 +1674,10 @@ function createAiM8BleClient({
   }
 
   async function cancelDownload() {
+    downloadGeneration += 1;
     const transport = activeDownload?.transport;
     failDownload(new Error("下载已取消"));
+    if (!transport) return;
     if (transport === "wifi") {
       await sendWifiFrame(buildRequest(COMMAND.STOP_FILE_DATA)).catch(
         () => undefined
@@ -1581,6 +1713,8 @@ function createAiM8BleClient({
   }
 
   function getLocalFilePath(fileName) {
+    if (/^import_\d+_[0-9a-f]+\.(aac|mp3|m4a|wav)$/.test(fileName))
+      return `${RNFS.DocumentDirectoryPath}/AiNote/imports/${fileName}`;
     return `${RNFS.DocumentDirectoryPath}/AiNote/${fileName}.aac`;
   }
 
@@ -1673,6 +1807,7 @@ function createAiM8BleClient({
     prepare,
     persistDevice,
     queryDeviceInfo,
+    queryManufacture,
     queryFileList,
     queryRecordingInfo,
     resumeRecording: () => simpleRecordingCommand(COMMAND.RESUME_RECORDING),
