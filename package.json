@@ -6,6 +6,6 @@
     "test": "node --test tests/*.test.js"
   },
   "dependencies": {
-    "@cozylife/subscription": "file:cozylife-subscription-1.1.2.tgz"
+    "@cozylife/subscription": "file:vendor/cozylife-subscription-1.1.2.tgz"
   }
 }

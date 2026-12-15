@@ -7,4 +7,7 @@ release/
 .DS_Store
 Thumbs.db
 cozylife-subscription-*.tgz
-!cozylife-subscription-1.1.2.tgz
+!vendor/cozylife-subscription-1.1.2.tgz
+*.bundle
+*.bundle.map
+*.zip
